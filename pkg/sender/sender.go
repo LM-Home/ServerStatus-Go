@@ -109,11 +109,21 @@ func (s *Sender) connect(ctx context.Context) {
 
 // readLine limits total consumed bytes, including discarded/malformed records.
 // ReadSlice bounds each read; a partial line is never parsed as a full record.
-func readLine(conn net.Conn, reader *bufio.Reader, remaining *int, idle time.Duration) (string, error) {
+func readLine(conn net.Conn, reader *bufio.Reader, remaining *int, idle time.Duration, overall time.Time) (string, error) {
 	var line []byte
 	for {
+		now := time.Now()
+		if !overall.IsZero() && !now.Before(overall) {
+			return "", context.DeadlineExceeded
+		}
+		deadline := overall
 		if idle > 0 {
-			if err := conn.SetReadDeadline(time.Now().Add(idle)); err != nil {
+			if idleDeadline := now.Add(idle); deadline.IsZero() || idleDeadline.Before(deadline) {
+				deadline = idleDeadline
+			}
+		}
+		if !deadline.IsZero() {
+			if err := conn.SetReadDeadline(deadline); err != nil {
 				return "", err
 			}
 		}
@@ -121,6 +131,12 @@ func readLine(conn net.Conn, reader *bufio.Reader, remaining *int, idle time.Dur
 		*remaining -= len(fragment)
 		if *remaining < 0 {
 			return "", fmt.Errorf("protocol metadata exceeds 1 MiB")
+		}
+		if !overall.IsZero() {
+			var timeout net.Error
+			if !time.Now().Before(overall) || (deadline.Equal(overall) && errors.As(err, &timeout) && timeout.Timeout()) {
+				return "", context.DeadlineExceeded
+			}
 		}
 		line = append(line, fragment...)
 		if errors.Is(err, bufio.ErrBufferFull) {
@@ -132,7 +148,7 @@ func readLine(conn net.Conn, reader *bufio.Reader, remaining *int, idle time.Dur
 
 func (s *Sender) handleAuth(conn net.Conn, reader *bufio.Reader) bool {
 	remaining := maxMetadataBytes
-	line, err := readLine(conn, reader, &remaining, 0)
+	line, err := readLine(conn, reader, &remaining, 0, time.Time{})
 	if err != nil || !strings.Contains(line, "Authentication required") {
 		slog.Error("Auth requirement check failed", "err", err)
 		return false
@@ -141,7 +157,7 @@ func (s *Sender) handleAuth(conn net.Conn, reader *bufio.Reader) bool {
 		slog.Error("Send auth failed", "err", err)
 		return false
 	}
-	line, err = readLine(conn, reader, &remaining, 0)
+	line, err = readLine(conn, reader, &remaining, 0, time.Time{})
 	if err != nil || !strings.Contains(line, "Authentication successful") {
 		slog.Error("Auth failed", "response", line, "err", err)
 		return false
@@ -151,12 +167,14 @@ func (s *Sender) handleAuth(conn net.Conn, reader *bufio.Reader) bool {
 }
 
 func (s *Sender) handleMonitorConfig(ctx context.Context, conn net.Conn, reader *bufio.Reader) error {
+	return s.handleMonitorConfigWithTimeouts(ctx, conn, reader, connectionTimeout, metadataIdle)
+}
+
+func (s *Sender) handleMonitorConfigWithTimeouts(ctx context.Context, conn net.Conn, reader *bufio.Reader, total, idle time.Duration) error {
 	defer conn.SetReadDeadline(time.Time{})
-	if err := conn.SetReadDeadline(time.Now().Add(connectionTimeout)); err != nil {
-		return err
-	}
+	overall := time.Now().Add(total)
 	remaining := maxMetadataBytes
-	mode, err := readLine(conn, reader, &remaining, 0)
+	mode, err := readLine(conn, reader, &remaining, 0, overall)
 	if err != nil {
 		return err
 	}
@@ -166,8 +184,11 @@ func (s *Sender) handleMonitorConfig(ctx context.Context, conn net.Conn, reader 
 
 	servers := make(map[string]*common.MonitorServer)
 	for {
-		line, err := readLine(conn, reader, &remaining, metadataIdle)
+		line, err := readLine(conn, reader, &remaining, idle, overall)
 		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				return err
+			}
 			var timeout net.Error
 			if errors.As(err, &timeout) && timeout.Timeout() {
 				break // No count/terminator exists; discard any incomplete final record.
@@ -195,6 +216,9 @@ func (s *Sender) handleMonitorConfig(ctx context.Context, conn net.Conn, reader 
 		}
 	}
 
+	if !time.Now().Before(overall) {
+		return context.DeadlineExceeded
+	}
 	s.store.Update(func(st *common.Store) {
 		for _, ms := range st.MonitorServers {
 			close(ms.Stop)
@@ -225,15 +249,16 @@ func (s *Sender) sendStatusLoopWithIntervals(ctx context.Context, conn net.Conn,
 	defer heartbeatTimer.Stop()
 	for {
 		var line string
+		var statusTick time.Time
 		select {
 		case <-ctx.Done():
 			return
-		case <-statusTimer.C:
-			s.sendCount++
-			statusTimer.Reset(nextInterval())
+		case tick := <-statusTimer.C:
+			statusTick = tick
 			data, err := json.Marshal(s.buildStatus())
 			if err != nil {
 				slog.Error("Marshal status failed", "err", err)
+				statusTimer.Reset(time.Until(tick.Add(nextInterval())))
 				continue
 			}
 			line = "update " + string(data) + "\n"
@@ -241,9 +266,17 @@ func (s *Sender) sendStatusLoopWithIntervals(ctx context.Context, conn net.Conn,
 			line = "pong off\n"
 		}
 		conn.SetWriteDeadline(time.Now().Add(connectionTimeout))
-		if _, err := io.WriteString(conn, line); err != nil {
+		n, err := io.WriteString(conn, line)
+		if err == nil && n != len(line) {
+			err = io.ErrShortWrite
+		}
+		if err != nil {
 			slog.Error("Send failed", "err", err)
 			return
+		}
+		if !statusTick.IsZero() {
+			s.sendCount++
+			statusTimer.Reset(time.Until(statusTick.Add(nextInterval())))
 		}
 		heartbeatTimer.Reset(heartbeat)
 	}
