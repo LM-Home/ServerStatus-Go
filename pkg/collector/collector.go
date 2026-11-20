@@ -74,9 +74,9 @@ func (c *Collector) Wait() {
 	c.workers.Wait()
 }
 
-func (c *Collector) CollectAll(ctx context.Context) {
-	if ctx.Err() != nil {
-		return
+func (c *Collector) CollectAll(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	uptime := c.getUptime()
 	load1, load5, load15 := c.getLoad()
@@ -86,14 +86,12 @@ func (c *Collector) CollectAll(ctx context.Context) {
 	tcp, udp, process, thread := c.getTupd()
 
 	var netIn, netOut uint64
-	vnstatOK := false
+	var vnstatErr error
 	if c.cfg.IsVnstat {
-		var err error
-		netIn, netOut, err = c.trafficVnstat(ctx)
-		vnstatOK = err == nil
+		netIn, netOut, vnstatErr = c.trafficVnstat(ctx)
 	}
-	if ctx.Err() != nil {
-		return
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	c.store.Update(func(s *common.Store) {
@@ -112,11 +110,12 @@ func (c *Collector) CollectAll(ctx context.Context) {
 		s.UDP = udp
 		s.Process = process
 		s.Thread = thread
-		if vnstatOK {
+		if c.cfg.IsVnstat && vnstatErr == nil {
 			s.NetworkIn = netIn
 			s.NetworkOut = netOut
 		}
 	})
+	return vnstatErr
 }
 
 func (c *Collector) getUptime() uint64 {

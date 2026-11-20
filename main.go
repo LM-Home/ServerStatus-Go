@@ -60,14 +60,9 @@ func main() {
 		defer collection.Done()
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				coll.CollectAll(ctx)
-			}
-		}
+		runCollectionLoop(ctx, ticker.C, coll.CollectAll, func(err error) {
+			slog.Warn("vnstat collection failed", "error", err)
+		})
 	}()
 
 	// 6. Start sender (main loop)
@@ -81,4 +76,30 @@ func main() {
 	cancel()
 	collection.Wait()
 	coll.Wait()
+}
+
+func runCollectionLoop(ctx context.Context, ticks <-chan time.Time, collect func(context.Context) error, warn func(error)) {
+	failed := false
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case _, ok := <-ticks:
+			if !ok {
+				return
+			}
+			err := collect(ctx)
+			if ctx.Err() != nil {
+				return
+			}
+			if err != nil {
+				if !failed {
+					warn(err)
+				}
+				failed = true
+				continue
+			}
+			failed = false
+		}
+	}
 }
