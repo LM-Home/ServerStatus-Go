@@ -2,9 +2,12 @@ package config
 
 import (
 	"flag"
+	"fmt"
 	"log"
+	"math"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type Config struct {
@@ -55,43 +58,111 @@ func LoadConfig() *Config {
 	}
 
 	if *dsn != "" {
-		cfg.parseDSN(*dsn)
+		if err := cfg.parseDSN(*dsn); err != nil {
+			log.Fatal(err)
+		}
 	}
 
 	cfg.validate()
 	return cfg
 }
 
-func (c *Config) parseDSN(dsn string) {
-	parts := strings.Split(dsn, "@")
-	if len(parts) != 2 {
-		log.Fatal("DSN 格式错误, 缺少 @ 符号, 应为 username:password@host:port")
+func IntervalDuration(seconds float64) (time.Duration, error) {
+	if math.IsNaN(seconds) || math.IsInf(seconds, 0) || seconds <= 0 {
+		return 0, fmt.Errorf("interval must be a finite positive number")
 	}
-	auth := strings.Split(parts[0], ":")
-	if len(auth) != 2 {
-		log.Fatal("DSN 格式错误, 缺少 : 号符, 应为 username:password@host:port")
+	nanos := seconds * float64(time.Second)
+	if nanos < float64(time.Millisecond) {
+		return 0, fmt.Errorf("interval must be at least 1ms")
 	}
-	c.User = auth[0]
-	c.Password = auth[1]
+	if nanos > float64(math.MaxInt64)/5 {
+		return 0, fmt.Errorf("five-times interval overflows time.Duration")
+	}
+	duration := time.Duration(nanos)
+	if duration <= 0 || duration > time.Duration(math.MaxInt64/5) {
+		return 0, fmt.Errorf("interval cannot be represented safely")
+	}
+	return duration, nil
+}
 
-	addr := strings.Split(parts[1], ":")
-	c.Server = addr[0]
-	if len(addr) == 2 {
-		port, err := strconv.Atoi(addr[1])
-		if err == nil {
-			c.Port = port
+func (c *Config) parseDSN(dsn string) error {
+	at := strings.LastIndex(dsn, "@")
+	if at < 0 {
+		return fmt.Errorf("DSN 格式错误, 缺少 @ 符号, 应为 username:password@host:port")
+	}
+	auth := dsn[:at]
+	colon := strings.IndexByte(auth, ':')
+	if colon < 0 {
+		return fmt.Errorf("DSN 格式错误, 缺少 : 号符, 应为 username:password@host:port")
+	}
+	user, password := auth[:colon], auth[colon+1:]
+	if user == "" || password == "" {
+		return fmt.Errorf("DSN 用户名和密码不能为空")
+	}
+
+	endpoint := dsn[at+1:]
+	if endpoint == "" {
+		return fmt.Errorf("DSN 主机地址不能为空")
+	}
+	host, portText, hasPort, err := splitDSNEndpoint(endpoint)
+	if err != nil {
+		return err
+	}
+	if host == "" {
+		return fmt.Errorf("DSN 主机地址不能为空")
+	}
+	port := c.Port
+	if hasPort {
+		port, err = strconv.Atoi(portText)
+		if err != nil || port < 1 || port > 65535 {
+			return fmt.Errorf("DSN 端口号必须在1到65535之间")
 		}
 	}
+	c.User, c.Password, c.Server, c.Port = user, password, host, port
+	return nil
+}
+
+func splitDSNEndpoint(endpoint string) (host, port string, hasPort bool, err error) {
+	if strings.HasPrefix(endpoint, "[") {
+		close := strings.IndexByte(endpoint, ']')
+		if close < 0 {
+			return "", "", false, fmt.Errorf("DSN IPv6 地址缺少 ]")
+		}
+		host = endpoint[1:close]
+		rest := endpoint[close+1:]
+		if rest == "" {
+			return host, "", false, nil
+		}
+		if !strings.HasPrefix(rest, ":") || len(rest) == 1 {
+			return "", "", false, fmt.Errorf("DSN 端口格式错误")
+		}
+		return host, rest[1:], true, nil
+	}
+	colonCount := strings.Count(endpoint, ":")
+	if colonCount == 0 {
+		return endpoint, "", false, nil
+	}
+	if colonCount != 1 {
+		return "", "", false, fmt.Errorf("DSN IPv6 地址必须使用方括号")
+	}
+	parts := strings.SplitN(endpoint, ":", 2)
+	if parts[1] == "" {
+		return "", "", false, fmt.Errorf("DSN 端口格式错误")
+	}
+	return parts[0], parts[1], true, nil
 }
 
 func (c *Config) validate() {
 	if c.Port < 1 || c.Port > 65535 {
 		log.Fatal("端口号必须在1到65535之间")
 	}
+	if _, err := IntervalDuration(c.Interval); err != nil {
+		log.Fatal(err)
+	}
 	if c.Server == "" || c.User == "" || c.Password == "" {
 		log.Fatal("主机地址、用户名和密码不能为空")
 	}
-	
+
 	switch strings.ToLower(c.ProbeProtocolPrefer) {
 	case "ipv4":
 		c.ProbeProtocolPrefer = "ip4"
