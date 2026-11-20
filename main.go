@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -18,6 +19,11 @@ import (
 func main() {
 	// 1. Load config
 	cfg := config.LoadConfig()
+	interval, err := config.IntervalDuration(cfg.Interval)
+	if err != nil {
+		slog.Error("Invalid collection interval", "error", err)
+		return
+	}
 
 	// 1.5 Setup Logger
 	level := slog.LevelInfo
@@ -41,21 +47,25 @@ func main() {
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
 
 	// 5. Start background tasks
-	coll.Start()
+	coll.Start(ctx)
 	mon.Start(ctx)
 
 	// Periodic collection
+	var collection sync.WaitGroup
+	collection.Add(1)
 	go func() {
-		ticker := time.NewTicker(time.Duration(cfg.Interval) * time.Second)
+		defer collection.Done()
+		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				coll.CollectAll()
+				coll.CollectAll(ctx)
 			}
 		}
 	}()
@@ -69,5 +79,6 @@ func main() {
 	<-sigCh
 	slog.Info("Shutting down...")
 	cancel()
-	time.Sleep(1 * time.Second)
+	collection.Wait()
+	coll.Wait()
 }

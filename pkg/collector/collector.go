@@ -2,12 +2,15 @@ package collector
 
 import (
 	"bufio"
+	"context"
 	"fmt"
+	"io"
+	"math"
 	"os"
 	"os/exec"
-	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -19,23 +22,34 @@ import (
 )
 
 var (
-	ValidFs = []string{"ext4", "ext3", "ext2", "reiserfs", "jfs", "btrfs", "fuseblk", "zfs", "simfs", "ntfs", "fat32", "exfat", "xfs", "apfs"}
+	ValidFs  = []string{"ext4", "ext3", "ext2", "reiserfs", "jfs", "btrfs", "fuseblk", "zfs", "simfs", "ntfs", "fat32", "exfat", "xfs", "apfs"}
 	cachedFs = make(map[string]struct{})
 )
 
 type Collector struct {
-	cfg   *config.Config
-	store *common.Store
+	cfg              *config.Config
+	store            *common.Store
+	workers          sync.WaitGroup
+	readNetBytes     func() (uint64, uint64, error)
+	readCPUTime      func() (cpuTime, error)
+	readDiskCounters func(context.Context) (map[string]disk.IOCountersStat, error)
 }
 
 func NewCollector(cfg *config.Config, store *common.Store) *Collector {
-	return &Collector{cfg: cfg, store: store}
+	c := &Collector{cfg: cfg, store: store}
+	c.readNetBytes = c.getNetBytes
+	c.readCPUTime = c.getCPUTime
+	c.readDiskCounters = func(ctx context.Context) (map[string]disk.IOCountersStat, error) {
+		return disk.IOCountersWithContext(ctx)
+	}
+	return c
 }
 
-func (c *Collector) Start() {
-	go c.netSpeedMonitor()
-	go c.diskIOMonitor()
-
+func (c *Collector) Start(ctx context.Context) {
+	interval, err := config.IntervalDuration(c.cfg.Interval)
+	if err != nil || ctx.Err() != nil {
+		return
+	}
 	cores := c.getCPUCores()
 	model := c.getCPUModel()
 	osName := c.getOS()
@@ -44,22 +58,39 @@ func (c *Collector) Start() {
 		s.CPUModel = model
 		s.OS = osName
 	})
+	c.workers.Add(2)
+	go func() {
+		defer c.workers.Done()
+		c.netSpeedMonitor(ctx, interval)
+	}()
+	go func() {
+		defer c.workers.Done()
+		c.diskIOMonitor(ctx, interval)
+	}()
 }
 
-func (c *Collector) CollectAll() {
+// Wait joins the sampling workers started by Start after their context is cancelled.
+func (c *Collector) Wait() {
+	c.workers.Wait()
+}
+
+func (c *Collector) CollectAll(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
 	uptime := c.getUptime()
 	load1, load5, load15 := c.getLoad()
 	memTotal, memUsed, swapTotal, swapUsed := c.getMemory()
 	hddTotal, hddUsed := c.getDisk()
-	cpu := c.getCPU()
+	cpu := c.getCPU(ctx)
 	tcp, udp, process, thread := c.getTupd()
 
 	var netIn, netOut uint64
 	if c.cfg.IsVnstat {
-		netIn, netOut, _ = c.trafficVnstat()
-	} else {
-		rx, tx, _ := c.getNetBytes()
-		netIn, netOut = uint64(rx), uint64(tx)
+		netIn, netOut, _ = c.trafficVnstat(ctx)
+	}
+	if ctx.Err() != nil {
+		return
 	}
 
 	c.store.Update(func(s *common.Store) {
@@ -78,8 +109,10 @@ func (c *Collector) CollectAll() {
 		s.UDP = udp
 		s.Process = process
 		s.Thread = thread
-		s.NetworkIn = netIn
-		s.NetworkOut = netOut
+		if c.cfg.IsVnstat {
+			s.NetworkIn = netIn
+			s.NetworkOut = netOut
+		}
 	})
 }
 
@@ -176,13 +209,19 @@ func (c *Collector) checkValidFs(name string) bool {
 	return false
 }
 
-func (c *Collector) getCPU() float64 {
-	start, err := c.getCPUTime()
+func (c *Collector) getCPU(ctx context.Context) float64 {
+	interval, err := config.IntervalDuration(c.cfg.Interval)
+	if err != nil || ctx.Err() != nil {
+		return 0
+	}
+	start, err := c.readCPUTime()
 	if err != nil {
 		return 0
 	}
-	time.Sleep(time.Duration(c.cfg.Interval) * time.Second)
-	end, err := c.getCPUTime()
+	if !waitForSample(ctx, interval) {
+		return 0
+	}
+	end, err := c.readCPUTime()
 	if err != nil {
 		return 0
 	}
@@ -218,88 +257,171 @@ func (c *Collector) getCPUTime() (cpuTime, error) {
 	return cpuTime{u, n, s, i}, nil
 }
 
-func (c *Collector) netSpeedMonitor() {
-	interval := time.Duration(c.cfg.Interval) * time.Second
-	c.store.Update(func(s *common.Store) {
-		s.NetClock = float64(time.Now().UnixNano()) / 1e9
-	})
-	for {
-		rx, tx, err := c.getNetBytes()
-		if err != nil {
-			time.Sleep(interval)
-			continue
+func (c *Collector) netSpeedMonitor(ctx context.Context, interval time.Duration) {
+	var sample networkSample
+	for ctx.Err() == nil {
+		rx, tx, err := c.readNetBytes()
+		if err == nil {
+			now := time.Now()
+			read, write, elapsed := sample.update(rx, tx, now)
+			c.store.Update(func(s *common.Store) {
+				s.NetworkRx, s.NetworkTx = read, write
+				s.NetDiff = elapsed.Seconds()
+				s.NetClock = float64(now.UnixNano()) / 1e9
+				s.AvgRx, s.AvgTx = nonnegativeInt64(float64(rx)), nonnegativeInt64(float64(tx))
+				// The speed sample also supplies cumulative bytes; vnstat retains
+				// ownership of cumulative totals when explicitly enabled.
+				if !c.cfg.IsVnstat {
+					s.NetworkIn, s.NetworkOut = rx, tx
+				}
+			})
 		}
-		now := float64(time.Now().UnixNano()) / 1e9
-		c.store.Update(func(s *common.Store) {
-			s.NetDiff = now - s.NetClock
-			if s.NetDiff > 0 && s.AvgRx > 0 { // Only calculate speed after first successful read
-				s.NetworkRx = int64(float64(rx-s.AvgRx) / s.NetDiff)
-				s.NetworkTx = int64(float64(tx-s.AvgTx) / s.NetDiff)
-			}
-			s.NetClock = now
-			s.AvgRx = rx
-			s.AvgTx = tx
-		})
-		time.Sleep(interval)
+		if !waitForSample(ctx, interval) {
+			return
+		}
 	}
 }
 
-func (c *Collector) getNetBytes() (rx, tx int64, err error) {
+func waitForSample(ctx context.Context, interval time.Duration) bool {
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return ctx.Err() == nil
+	}
+}
+
+func (c *Collector) getNetBytes() (rx, tx uint64, err error) {
 	file, err := os.Open("/proc/net/dev")
 	if err != nil {
 		return 0, 0, err
 	}
 	defer file.Close()
-	scanner := bufio.NewScanner(file)
-	scanner.Scan()
-	scanner.Scan()
-	virtRegex := regexp.MustCompile(`lo|tun|docker|veth|br-|vmbr|vnet|kube`)
+	return parseNetDev(file)
+}
+
+func isIgnoredNetworkInterface(name string) bool {
+	name = strings.ToLower(strings.TrimSpace(name))
+	if name == "" || name == "lo" || strings.HasPrefix(name, "loopback") {
+		return true
+	}
+	if strings.HasPrefix(name, "lo") {
+		digits := true
+		for _, r := range name[2:] {
+			if r < '0' || r > '9' {
+				digits = false
+				break
+			}
+		}
+		if digits {
+			return true
+		}
+	}
+	for _, prefix := range []string{"tun", "docker", "veth", "br-", "vmbr", "vnet", "kube"} {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseNetDev(reader io.Reader) (rx, tx uint64, err error) {
+	scanner := bufio.NewScanner(reader)
 	for scanner.Scan() {
-		parts := strings.Fields(scanner.Text())
-		if len(parts) < 10 {
+		name, counters, ok := strings.Cut(scanner.Text(), ":")
+		if !ok || isIgnoredNetworkInterface(name) {
 			continue
 		}
-		dev := strings.TrimSuffix(parts[0], ":")
-		if virtRegex.MatchString(dev) {
+		parts := strings.Fields(counters)
+		if len(parts) < 16 {
 			continue
 		}
-		r, _ := strconv.ParseInt(parts[1], 10, 64)
-		t, _ := strconv.ParseInt(parts[9], 10, 64)
+		r, rxErr := strconv.ParseUint(parts[0], 10, 64)
+		t, txErr := strconv.ParseUint(parts[8], 10, 64)
+		if rxErr != nil || txErr != nil {
+			continue
+		}
 		rx += r
 		tx += t
 	}
 	return rx, tx, scanner.Err()
 }
 
-func (c *Collector) diskIOMonitor() {
-	interval := time.Duration(c.cfg.Interval) * time.Second
-	for {
-		first, err := disk.IOCounters()
+func counterDelta(current, previous uint64) uint64 {
+	if current < previous {
+		return 0
+	}
+	return current - previous
+}
+
+type networkSample struct {
+	rx, tx      uint64
+	at          time.Time
+	initialized bool
+}
+
+func (s *networkSample) update(rx, tx uint64, now time.Time) (read, write int64, elapsed time.Duration) {
+	if s.initialized {
+		elapsed = now.Sub(s.at)
+		if elapsed > 0 {
+			read = nonnegativeInt64(float64(counterDelta(rx, s.rx)) / elapsed.Seconds())
+			write = nonnegativeInt64(float64(counterDelta(tx, s.tx)) / elapsed.Seconds())
+		} else {
+			elapsed = 0
+		}
+	}
+	s.rx, s.tx, s.at, s.initialized = rx, tx, now, true
+	return
+}
+
+func nonnegativeInt64(value float64) int64 {
+	if value >= float64(math.MaxInt64) {
+		return math.MaxInt64
+	}
+	return int64(value)
+}
+
+func diskCounterDelta(first, second map[string]disk.IOCountersStat) (read, write int64) {
+	for dev, before := range first {
+		if after, ok := second[dev]; ok && before.Name == after.Name {
+			read = addCounterDelta(read, counterDelta(after.ReadBytes, before.ReadBytes))
+			write = addCounterDelta(write, counterDelta(after.WriteBytes, before.WriteBytes))
+		}
+	}
+	return
+}
+
+func addCounterDelta(total int64, delta uint64) int64 {
+	if delta > uint64(math.MaxInt64-total) {
+		return math.MaxInt64
+	}
+	return total + int64(delta)
+}
+
+func (c *Collector) diskIOMonitor(ctx context.Context, interval time.Duration) {
+	var previous map[string]disk.IOCountersStat
+	for ctx.Err() == nil {
+		current, err := c.readDiskCounters(ctx)
 		if err != nil {
-			time.Sleep(interval)
-			continue
+			previous = nil
+		} else {
+			read, write := diskCounterDelta(previous, current)
+			c.store.Update(func(s *common.Store) {
+				// Keep the existing unit: bytes transferred in this interval.
+				s.IoRead, s.IoWrite = read, write
+			})
+			previous = current
 		}
-		time.Sleep(interval)
-		second, err := disk.IOCounters()
-		if err != nil {
-			continue
+		if !waitForSample(ctx, interval) {
+			return
 		}
-		var r, w int64
-		for dev, ioFir := range first {
-			if ioSec, ok := second[dev]; ok && ioFir.Name == ioSec.Name {
-				r += int64(ioSec.ReadBytes - ioFir.ReadBytes)
-				w += int64(ioSec.WriteBytes - ioFir.WriteBytes)
-			}
-		}
-		c.store.Update(func(s *common.Store) {
-			s.IoRead = r
-			s.IoWrite = w
-		})
 	}
 }
 
-func (c *Collector) trafficVnstat() (uint64, uint64, error) {
-	buf, err := exec.Command("vnstat", "--oneline", "b").Output()
+func (c *Collector) trafficVnstat(ctx context.Context) (uint64, uint64, error) {
+	buf, err := exec.CommandContext(ctx, "vnstat", "--oneline", "b").Output()
 	if err != nil {
 		return 0, 0, err
 	}
