@@ -163,17 +163,23 @@ func (m *Monitor) StartCustomMonitor(ctx context.Context, name string, ms *commo
 		success, dns, conn, down := m.monitorCheck(ms.Type, ms.Host)
 		if success {
 			history = append(history, 1)
-			ms.DnsTime = dns
-			ms.ConnectTime = conn
-			ms.DownloadTime = down
 		} else {
 			lostCount++
 			history = append(history, 0)
 		}
 
-		if len(history) > 5 {
-			ms.OnlineRate = 1 - float64(lostCount)/float64(len(history))
-		}
+		// Publish metrics under the same Store lock used by status readers.
+		// Probes above can block on the network and must stay outside this lock.
+		m.store.Update(func(_ *common.Store) {
+			if success {
+				ms.DnsTime = dns
+				ms.ConnectTime = conn
+				ms.DownloadTime = down
+			}
+			if len(history) > 5 {
+				ms.OnlineRate = 1 - float64(lostCount)/float64(len(history))
+			}
+		})
 
 		time.Sleep(userInterval)
 	}
