@@ -2,6 +2,7 @@ package collector
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -228,20 +229,39 @@ func (c *Collector) getCPU(ctx context.Context) float64 {
 	if err != nil {
 		return 0
 	}
-	total := end.Total() - start.Total()
-	idle := end.idle - start.idle
+	return cpuPercent(start, end)
+}
+
+func cpuPercent(start, end cpuTime) float64 {
+	startBusy := [...]uint64{start.user, start.nice, start.system, start.irq, start.softirq, start.steal}
+	endBusy := [...]uint64{end.user, end.nice, end.system, end.irq, end.softirq, end.steal}
+	if end.idle < start.idle {
+		return 0
+	}
+	var busy float64
+	for i, after := range endBusy {
+		before := startBusy[i]
+		if after < before {
+			return 0
+		}
+		// Subtract before conversion to retain small deltas at large counter values.
+		busy += float64(after - before)
+	}
+	idle := float64(end.idle - start.idle)
+	// Linux iowait can decrease; treat that as no iowait during this interval.
+	if end.iowait > start.iowait {
+		idle += float64(end.iowait - start.iowait)
+	}
+	total := busy + idle
 	if total == 0 {
 		return 0
 	}
-	return 100 - (float64(idle) / float64(total) * 100)
+	return (busy / total) * 100
 }
 
 type cpuTime struct {
-	user, nice, system, idle uint64
-}
-
-func (ct cpuTime) Total() uint64 {
-	return ct.user + ct.nice + ct.system + ct.idle
+	user, nice, system, idle    uint64
+	iowait, irq, softirq, steal uint64
 }
 
 func (c *Collector) getCPUTime() (cpuTime, error) {
@@ -249,15 +269,34 @@ func (c *Collector) getCPUTime() (cpuTime, error) {
 	if err != nil {
 		return cpuTime{}, err
 	}
-	parts := strings.Fields(string(data))
-	if len(parts) < 5 {
-		return cpuTime{}, fmt.Errorf("invalid stat format")
+	return parseCPUTime(data)
+}
+
+func parseCPUTime(data []byte) (cpuTime, error) {
+	if newline := bytes.IndexByte(data, '\n'); newline >= 0 {
+		data = data[:newline]
 	}
-	u, _ := strconv.ParseUint(parts[1], 10, 64)
-	n, _ := strconv.ParseUint(parts[2], 10, 64)
-	s, _ := strconv.ParseUint(parts[3], 10, 64)
-	i, _ := strconv.ParseUint(parts[4], 10, 64)
-	return cpuTime{u, n, s, i}, nil
+	parts := bytes.Fields(data)
+	if len(parts) < 5 || string(parts[0]) != "cpu" {
+		return cpuTime{}, fmt.Errorf("invalid /proc/stat aggregate CPU row")
+	}
+
+	var sample cpuTime
+	counters := [...]*uint64{
+		&sample.user, &sample.nice, &sample.system, &sample.idle,
+		&sample.iowait, &sample.irq, &sample.softirq, &sample.steal,
+	}
+	for i, field := range parts[1:] {
+		value, err := strconv.ParseUint(string(field), 10, 64)
+		if err != nil {
+			return cpuTime{}, fmt.Errorf("/proc/stat CPU counter %d: %w", i+1, err)
+		}
+		// Guest counters are already included in user and nice.
+		if i < len(counters) {
+			*counters[i] = value
+		}
+	}
+	return sample, nil
 }
 
 func (c *Collector) netSpeedMonitor(ctx context.Context, interval time.Duration) {
