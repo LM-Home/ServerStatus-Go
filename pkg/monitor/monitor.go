@@ -67,6 +67,9 @@ func (m *Monitor) networkCheckWorker(ctx context.Context) {
 			return
 		}
 		m.store.Update(func(s *common.Store) {
+			if ctx.Err() != nil {
+				return
+			}
 			s.Online4 = o4
 			s.Online6 = o6
 		})
@@ -130,6 +133,9 @@ func (m *Monitor) pingWorker(ctx context.Context, host, mark string, port int) {
 			lostCount++
 			history = append(history, 0)
 			m.store.Update(func(s *common.Store) {
+				if ctx.Err() != nil {
+					return
+				}
 				if mark == "CU" {
 					s.TimeCU = 0
 				}
@@ -145,6 +151,9 @@ func (m *Monitor) pingWorker(ctx context.Context, host, mark string, port int) {
 			delay := msRoundUp(time.Since(start))
 			history = append(history, 1)
 			m.store.Update(func(s *common.Store) {
+				if ctx.Err() != nil {
+					return
+				}
 				if mark == "CU" {
 					s.TimeCU = delay
 				}
@@ -160,6 +169,9 @@ func (m *Monitor) pingWorker(ctx context.Context, host, mark string, port int) {
 		if len(history) > historyLen/2 {
 			rate := float64(lostCount) / float64(len(history)) * 100
 			m.store.Update(func(s *common.Store) {
+				if ctx.Err() != nil {
+					return
+				}
 				if mark == "CU" {
 					s.PingCU = rate
 				}
