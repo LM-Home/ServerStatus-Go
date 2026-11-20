@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -70,7 +71,10 @@ func (m *Monitor) pingWorker(ctx context.Context, host, mark string, port int) {
 	const historyLen = 64
 	history := make([]int, 0, historyLen)
 	lostCount := 0
-	interval := time.Duration(m.cfg.Interval) * time.Second
+	interval, err := config.IntervalDuration(m.cfg.Interval)
+	if err != nil {
+		interval = time.Second
+	}
 
 	for {
 		select {
@@ -79,7 +83,7 @@ func (m *Monitor) pingWorker(ctx context.Context, host, mark string, port int) {
 		default:
 		}
 
-		ip, err := m.resolveIP(host)
+		ip, err := m.resolveIP(ctx, host)
 		if err != nil {
 			slog.Error("Ping resolve failed", "mark", mark, "host", host, "err", err)
 			ip = host
@@ -93,56 +97,105 @@ func (m *Monitor) pingWorker(ctx context.Context, host, mark string, port int) {
 		}
 
 		start := time.Now()
-		conn, err := net.DialTimeout("tcp", net.JoinHostPort(ip, strconv.Itoa(port)), time.Second)
+		dialer := net.Dialer{Timeout: time.Second}
+		conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(ip, strconv.Itoa(port)))
 		if err != nil {
 			lostCount++
 			history = append(history, 0)
 			m.store.Update(func(s *common.Store) {
-				if mark == "CU" { s.TimeCU = 0 }
-				if mark == "CM" { s.TimeCM = 0 }
-				if mark == "CT" { s.TimeCT = 0 }
+				if mark == "CU" {
+					s.TimeCU = 0
+				}
+				if mark == "CM" {
+					s.TimeCM = 0
+				}
+				if mark == "CT" {
+					s.TimeCT = 0
+				}
 			})
 		} else {
 			conn.Close()
 			delay := msRoundUp(time.Since(start))
 			history = append(history, 1)
 			m.store.Update(func(s *common.Store) {
-				if mark == "CU" { s.TimeCU = delay }
-				if mark == "CM" { s.TimeCM = delay }
-				if mark == "CT" { s.TimeCT = delay }
+				if mark == "CU" {
+					s.TimeCU = delay
+				}
+				if mark == "CM" {
+					s.TimeCM = delay
+				}
+				if mark == "CT" {
+					s.TimeCT = delay
+				}
 			})
 		}
 
 		if len(history) > historyLen/2 {
 			rate := float64(lostCount) / float64(len(history)) * 100
 			m.store.Update(func(s *common.Store) {
-				if mark == "CU" { s.PingCU = rate }
-				if mark == "CM" { s.PingCM = rate }
-				if mark == "CT" { s.PingCT = rate }
+				if mark == "CU" {
+					s.PingCU = rate
+				}
+				if mark == "CM" {
+					s.PingCM = rate
+				}
+				if mark == "CT" {
+					s.PingCT = rate
+				}
 			})
 		}
 
-		time.Sleep(interval)
+		if !waitInterval(ctx, interval) {
+			return
+		}
 	}
 }
 
-func (m *Monitor) resolveIP(host string) (string, error) {
-	if strings.Contains(host, ":") {
+func waitInterval(ctx context.Context, interval time.Duration) bool {
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func (m *Monitor) resolveIP(ctx context.Context, host string) (string, error) {
+	if net.ParseIP(host) != nil || strings.Contains(host, ":") {
 		return host, nil
 	}
 	prefer := strings.ToLower(m.cfg.ProbeProtocolPrefer)
-	ipAddr, err := net.ResolveIPAddr(prefer, host)
+	ips, err := net.DefaultResolver.LookupIP(ctx, prefer, host)
 	if err != nil {
 		return "", err
 	}
-	return ipAddr.IP.String(), nil
+	if len(ips) == 0 {
+		return "", fmt.Errorf("no IP addresses for %q", host)
+	}
+	return ips[0].String(), nil
 }
 
 func (m *Monitor) StartCustomMonitor(ctx context.Context, name string, ms *common.MonitorServer) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		select {
+		case <-ctx.Done():
+		case <-ms.Stop:
+			cancel()
+		}
+	}()
+
 	const historyLen = 64
 	history := make([]int, 0, historyLen)
 	lostCount := 0
-	userInterval := time.Duration(ms.Interval) * time.Second
+	// Server intervals are whole seconds. Guard the conversion as well as zero.
+	userInterval := time.Second
+	if ms.Interval > 0 && int64(ms.Interval) <= int64((1<<63-1)/time.Second) {
+		userInterval = time.Duration(ms.Interval) * time.Second
+	}
 
 	for {
 		select {
@@ -160,7 +213,7 @@ func (m *Monitor) StartCustomMonitor(ctx context.Context, name string, ms *commo
 			history = history[1:]
 		}
 
-		success, dns, conn, down := m.monitorCheck(ms.Type, ms.Host)
+		success, dns, conn, down := m.monitorCheck(ctx, ms.Type, ms.Host)
 		if success {
 			history = append(history, 1)
 		} else {
@@ -175,45 +228,61 @@ func (m *Monitor) StartCustomMonitor(ctx context.Context, name string, ms *commo
 				ms.DnsTime = dns
 				ms.ConnectTime = conn
 				ms.DownloadTime = down
+			} else {
+				ms.DnsTime = 0
+				ms.ConnectTime = 0
+				ms.DownloadTime = 0
 			}
 			if len(history) > 5 {
 				ms.OnlineRate = 1 - float64(lostCount)/float64(len(history))
 			}
 		})
 
-		time.Sleep(userInterval)
+		if !waitInterval(ctx, userInterval) {
+			return
+		}
 	}
 }
 
-func (m *Monitor) monitorCheck(protocol, host string) (bool, int, int, int) {
+func (m *Monitor) monitorCheck(ctx context.Context, protocol, host string) (bool, int, int, int) {
 	switch protocol {
 	case "http", "https":
-		return m.monitorHTTP(protocol, host)
+		return m.monitorHTTP(ctx, protocol, host)
 	case "tcp":
-		return m.monitorTCP(host)
+		return m.monitorTCP(ctx, host)
 	default:
 		return false, 0, 0, 0
 	}
 }
 
-func (m *Monitor) monitorHTTP(protocol, host string) (bool, int, int, int) {
-	address := strings.TrimPrefix(host, protocol+"://")
+func (m *Monitor) monitorHTTP(ctx context.Context, protocol, host string) (bool, int, int, int) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	target, err := url.Parse(host)
+	if err != nil || target.Scheme != protocol || target.Hostname() == "" {
+		return false, 0, 0, 0
+	}
 	start := time.Now()
-	if _, err := m.resolveIP(address); err != nil {
+	if _, err := m.resolveIP(ctx, target.Hostname()); err != nil {
 		return false, 0, 0, 0
 	}
 	dnsTime := msRoundUp(time.Since(start))
 
-	client := &http.Client{
-		Timeout: 5 * time.Second,
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-		},
+	transport := &http.Transport{
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+	}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Timeout: 5 * time.Second, Transport: transport}
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
+	if err != nil {
+		return false, dnsTime, 0, 0
 	}
 
 	start = time.Now()
-	resp, err := client.Get(host)
-	if err != nil { return false, dnsTime, 0, 0 }
+	resp, err := client.Do(request)
+	if err != nil {
+		return false, dnsTime, 0, 0
+	}
 	defer resp.Body.Close()
 	roundTrip := msRoundUp(time.Since(start))
 
@@ -224,19 +293,54 @@ func (m *Monitor) monitorHTTP(protocol, host string) (bool, int, int, int) {
 	return false, dnsTime, roundTrip, 0
 }
 
-func (m *Monitor) monitorTCP(host string) (bool, int, int, int) {
-	parts := strings.Split(host, ":")
-	if len(parts) != 2 { return false, 0, 0, 0 }
-	
+func parseTCPHostPort(target string) (host, port string, err error) {
+	host, port, err = net.SplitHostPort(target)
+	if err != nil {
+		return "", "", err
+	}
+	if host == "" || port == "" {
+		return "", "", fmt.Errorf("TCP target requires a host and port")
+	}
+	for _, digit := range port {
+		if digit < '0' || digit > '9' {
+			return "", "", fmt.Errorf("TCP port must be numeric")
+		}
+	}
+	number, err := strconv.Atoi(port)
+	if err != nil || number < 1 || number > 65535 {
+		return "", "", fmt.Errorf("TCP port must be between 1 and 65535")
+	}
+	return host, port, nil
+}
+
+func (m *Monitor) monitorTCP(ctx context.Context, target string) (bool, int, int, int) {
+	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+	host, port, err := parseTCPHostPort(target)
+	if err != nil {
+		return false, 0, 0, 0
+	}
+
 	start := time.Now()
-	ip, err := m.resolveIP(parts[0])
-	if err != nil { return false, 0, 0, 0 }
+	ip, err := m.resolveIP(ctx, host)
+	if err != nil {
+		return false, 0, 0, 0
+	}
 	dnsTime := msRoundUp(time.Since(start))
 
 	start = time.Now()
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort(ip, parts[1]), 6*time.Second)
-	if err != nil { return false, dnsTime, 0, 0 }
+	dialer := net.Dialer{Timeout: 6 * time.Second}
+	conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(ip, port))
+	if err != nil {
+		return false, dnsTime, 0, 0
+	}
 	defer conn.Close()
+	stopClose := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stopClose()
+	deadline, _ := ctx.Deadline()
+	if err := conn.SetDeadline(deadline); err != nil {
+		return false, dnsTime, 0, 0
+	}
 	connectTime := msRoundUp(time.Since(start))
 
 	start = time.Now()
@@ -244,7 +348,9 @@ func (m *Monitor) monitorTCP(host string) (bool, int, int, int) {
 		return false, dnsTime, connectTime, 0
 	}
 	buf := make([]byte, 1024)
-	conn.Read(buf)
+	if n, err := conn.Read(buf); err != nil || n == 0 {
+		return false, dnsTime, connectTime, 0
+	}
 	return true, dnsTime, connectTime, msRoundUp(time.Since(start))
 }
 
@@ -260,7 +366,9 @@ func (m *Monitor) CheckNetwork(version int) bool {
 	}
 	// 强制指定 IP 协议栈（tcp4/tcp6）探测，避免仅单栈可达的机器被误判。
 	conn, err := net.DialTimeout(network, net.JoinHostPort(host, "80"), 2*time.Second)
-	if err != nil { return false }
+	if err != nil {
+		return false
+	}
 	conn.Close()
 	return true
 }
