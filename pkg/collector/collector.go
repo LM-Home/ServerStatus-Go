@@ -12,7 +12,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unsafe"
 
 	"ServiceStatus/pkg/common"
 	"ServiceStatus/pkg/config"
@@ -33,6 +32,7 @@ type Collector struct {
 	readNetBytes     func() (uint64, uint64, error)
 	readCPUTime      func() (cpuTime, error)
 	readDiskCounters func(context.Context) (map[string]disk.IOCountersStat, error)
+	runVnstat        func(context.Context) ([]byte, error)
 }
 
 func NewCollector(cfg *config.Config, store *common.Store) *Collector {
@@ -41,6 +41,9 @@ func NewCollector(cfg *config.Config, store *common.Store) *Collector {
 	c.readCPUTime = c.getCPUTime
 	c.readDiskCounters = func(ctx context.Context) (map[string]disk.IOCountersStat, error) {
 		return disk.IOCountersWithContext(ctx)
+	}
+	c.runVnstat = func(ctx context.Context) ([]byte, error) {
+		return exec.CommandContext(ctx, "vnstat", "--oneline", "b").Output()
 	}
 	return c
 }
@@ -86,8 +89,11 @@ func (c *Collector) CollectAll(ctx context.Context) {
 	tcp, udp, process, thread := c.getTupd()
 
 	var netIn, netOut uint64
+	vnstatOK := false
 	if c.cfg.IsVnstat {
-		netIn, netOut, _ = c.trafficVnstat(ctx)
+		var err error
+		netIn, netOut, err = c.trafficVnstat(ctx)
+		vnstatOK = err == nil
 	}
 	if ctx.Err() != nil {
 		return
@@ -109,7 +115,7 @@ func (c *Collector) CollectAll(ctx context.Context) {
 		s.UDP = udp
 		s.Process = process
 		s.Thread = thread
-		if c.cfg.IsVnstat {
+		if vnstatOK {
 			s.NetworkIn = netIn
 			s.NetworkOut = netOut
 		}
@@ -421,16 +427,26 @@ func (c *Collector) diskIOMonitor(ctx context.Context, interval time.Duration) {
 }
 
 func (c *Collector) trafficVnstat(ctx context.Context) (uint64, uint64, error) {
-	buf, err := exec.CommandContext(ctx, "vnstat", "--oneline", "b").Output()
+	buf, err := c.runVnstat(ctx)
 	if err != nil {
 		return 0, 0, err
 	}
-	vData := strings.Split(*(*string)(unsafe.Pointer(&buf)), ";")
-	if len(vData) != 15 {
-		return 0, 0, nil
+	return parseVnstatOutput(buf)
+}
+
+func parseVnstatOutput(data []byte) (rx, tx uint64, err error) {
+	fields := strings.Split(string(data), ";")
+	if len(fields) != 15 {
+		return 0, 0, fmt.Errorf("invalid vnstat field count: got %d, want 15", len(fields))
 	}
-	rx, _ := strconv.ParseUint(vData[12], 10, 64)
-	tx, _ := strconv.ParseUint(vData[13], 10, 64)
+	rx, err = strconv.ParseUint(fields[12], 10, 64)
+	if err != nil {
+		return 0, 0, fmt.Errorf("invalid vnstat receive total: %w", err)
+	}
+	tx, err = strconv.ParseUint(fields[13], 10, 64)
+	if err != nil {
+		return 0, 0, fmt.Errorf("invalid vnstat transmit total: %w", err)
+	}
 	return rx, tx, nil
 }
 
