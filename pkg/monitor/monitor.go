@@ -18,12 +18,19 @@ import (
 )
 
 type Monitor struct {
-	cfg   *config.Config
-	store *common.Store
+	cfg         *config.Config
+	store       *common.Store
+	lookupIP    func(context.Context, string, string) ([]net.IP, error)
+	dialContext func(context.Context, string, string) (net.Conn, error)
 }
 
 func NewMonitor(cfg *config.Config, store *common.Store) *Monitor {
-	return &Monitor{cfg: cfg, store: store}
+	return &Monitor{
+		cfg:         cfg,
+		store:       store,
+		lookupIP:    net.DefaultResolver.LookupIP,
+		dialContext: (&net.Dialer{}).DialContext,
+	}
 }
 
 // msRoundUp 将耗时舍入到毫秒，并保证成功探测至少为 1ms，
@@ -48,8 +55,17 @@ func (m *Monitor) networkCheckWorker(ctx context.Context) {
 	defer ticker.Stop()
 
 	check := func() {
-		o4 := m.CheckNetwork(4)
-		o6 := m.CheckNetwork(6)
+		if ctx.Err() != nil {
+			return
+		}
+		o4 := m.checkNetwork(ctx, 4)
+		if ctx.Err() != nil {
+			return
+		}
+		o6 := m.checkNetwork(ctx, 6)
+		if ctx.Err() != nil {
+			return
+		}
 		m.store.Update(func(s *common.Store) {
 			s.Online4 = o4
 			s.Online6 = o6
@@ -83,7 +99,12 @@ func (m *Monitor) pingWorker(ctx context.Context, host, mark string, port int) {
 		default:
 		}
 
-		ip, err := m.resolveIP(ctx, host)
+		attemptCtx, cancel := context.WithTimeout(ctx, time.Second)
+		ip, err := m.resolveIP(attemptCtx, host)
+		if ctx.Err() != nil {
+			cancel()
+			return
+		}
 		if err != nil {
 			slog.Error("Ping resolve failed", "mark", mark, "host", host, "err", err)
 			ip = host
@@ -97,8 +118,14 @@ func (m *Monitor) pingWorker(ctx context.Context, host, mark string, port int) {
 		}
 
 		start := time.Now()
-		dialer := net.Dialer{Timeout: time.Second}
-		conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(ip, strconv.Itoa(port)))
+		conn, err := m.dialContext(attemptCtx, "tcp", net.JoinHostPort(ip, strconv.Itoa(port)))
+		cancel()
+		if ctx.Err() != nil {
+			if conn != nil {
+				conn.Close()
+			}
+			return
+		}
 		if err != nil {
 			lostCount++
 			history = append(history, 0)
@@ -167,7 +194,7 @@ func (m *Monitor) resolveIP(ctx context.Context, host string) (string, error) {
 		return host, nil
 	}
 	prefer := strings.ToLower(m.cfg.ProbeProtocolPrefer)
-	ips, err := net.DefaultResolver.LookupIP(ctx, prefer, host)
+	ips, err := m.lookupIP(ctx, prefer, host)
 	if err != nil {
 		return "", err
 	}
@@ -270,6 +297,23 @@ func (m *Monitor) monitorHTTP(ctx context.Context, protocol, host string) (bool,
 
 	transport := &http.Transport{
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		DialContext: func(dialCtx context.Context, network, address string) (net.Conn, error) {
+			host, _, err := net.SplitHostPort(address)
+			if err != nil {
+				return nil, err
+			}
+			// Leave literals (including scoped IPv6) alone. Keep hostnames so
+			// the dialer can try all matching addresses, including redirects.
+			if net.ParseIP(host) == nil && !strings.Contains(host, ":") {
+				switch strings.ToLower(m.cfg.ProbeProtocolPrefer) {
+				case "ip4":
+					network = "tcp4"
+				case "ip6":
+					network = "tcp6"
+				}
+			}
+			return m.dialContext(dialCtx, network, address)
+		},
 	}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Timeout: 5 * time.Second, Transport: transport}
@@ -355,6 +399,10 @@ func (m *Monitor) monitorTCP(ctx context.Context, target string) (bool, int, int
 }
 
 func (m *Monitor) CheckNetwork(version int) bool {
+	return m.checkNetwork(context.Background(), version)
+}
+
+func (m *Monitor) checkNetwork(ctx context.Context, version int) bool {
 	// 直接使用 IP 字面量（阿里 DNS 任播地址 223.5.5.5 / 2400:3200::1）
 	// 作为探测目标，绕开域名解析不一致的问题（如 captive.apple.com 的
 	// AAAA 记录按地区/CDN 边缘时有时无，导致 v6 探测不可靠）。
@@ -365,7 +413,9 @@ func (m *Monitor) CheckNetwork(version int) bool {
 		network = "tcp6"
 	}
 	// 强制指定 IP 协议栈（tcp4/tcp6）探测，避免仅单栈可达的机器被误判。
-	conn, err := net.DialTimeout(network, net.JoinHostPort(host, "80"), 2*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	conn, err := m.dialContext(ctx, network, net.JoinHostPort(host, "80"))
 	if err != nil {
 		return false
 	}
