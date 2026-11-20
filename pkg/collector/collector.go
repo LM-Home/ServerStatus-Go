@@ -20,10 +20,7 @@ import (
 	"github.com/shirou/gopsutil/v3/host"
 )
 
-var (
-	ValidFs  = []string{"ext4", "ext3", "ext2", "reiserfs", "jfs", "btrfs", "fuseblk", "zfs", "simfs", "ntfs", "fat32", "exfat", "xfs", "apfs"}
-	cachedFs = make(map[string]struct{})
-)
+var ValidFs = []string{"ext4", "ext3", "ext2", "reiserfs", "jfs", "btrfs", "fuseblk", "zfs", "simfs", "ntfs", "fat32", "exfat", "xfs", "apfs"}
 
 type Collector struct {
 	cfg              *config.Config
@@ -187,28 +184,29 @@ func (c *Collector) getMemory() (total, used, swapTotal, swapUsed uint64) {
 
 func (c *Collector) getDisk() (total, used uint64) {
 	diskList, _ := disk.Partitions(false)
+	return aggregateDiskUsage(ValidFs, diskList, disk.Usage)
+}
+
+func aggregateDiskUsage(validFilesystems []string, partitions []disk.PartitionStat, usageLookup func(string) (*disk.UsageStat, error)) (total, used uint64) {
 	devices := make(map[string]struct{})
-	for _, d := range diskList {
-		if _, ok := devices[d.Device]; !ok && c.checkValidFs(d.Fstype) {
-			cachedFs[d.Mountpoint] = struct{}{}
-			devices[d.Device] = struct{}{}
-		}
-	}
-	for k := range cachedFs {
-		usage, err := disk.Usage(k)
-		if err != nil {
-			delete(cachedFs, k)
+	for _, partition := range partitions {
+		if _, seen := devices[partition.Device]; seen || !isValidFilesystem(partition.Fstype, validFilesystems) {
 			continue
 		}
+		usage, err := usageLookup(partition.Mountpoint)
+		if err != nil || usage == nil {
+			continue
+		}
+		devices[partition.Device] = struct{}{}
 		total += usage.Total / 1024 / 1024
 		used += usage.Used / 1024 / 1024
 	}
-	return
+	return total, used
 }
 
-func (c *Collector) checkValidFs(name string) bool {
-	for _, v := range ValidFs {
-		if strings.ToLower(name) == v {
+func isValidFilesystem(name string, validFilesystems []string) bool {
+	for _, valid := range validFilesystems {
+		if strings.ToLower(name) == valid {
 			return true
 		}
 	}
