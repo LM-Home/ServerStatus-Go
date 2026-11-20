@@ -1,8 +1,11 @@
 package sender
 
 import (
+	"bufio"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"strings"
@@ -17,25 +20,32 @@ import (
 var json = jsoniter.ConfigCompatibleWithStandardLibrary
 
 type Sender struct {
-	cfg        *config.Config
-	store      *common.Store
-	monitor    *monitor.Monitor
-	statusCh   chan common.ServerStatus
-	sendCount  int
+	cfg       *config.Config
+	store     *common.Store
+	monitor   *monitor.Monitor
+	statusCh  chan common.ServerStatus
+	sendCount int
 }
 
 const (
 	firstFastSendCount = 60
 	sendSlowFactor     = 5
+	heartbeatInterval  = 10 * time.Second
+	metadataIdle       = 100 * time.Millisecond
+	maxMetadataBytes   = 1 << 20
+	connectionTimeout  = 30 * time.Second
 )
 
 // nextInterval 返回下一次上报间隔：前60次使用 -interval，之后使用 -interval 的 5 倍。
 func (s *Sender) nextInterval() time.Duration {
-	interval := s.cfg.Interval
+	interval, err := config.IntervalDuration(s.cfg.Interval)
+	if err != nil {
+		return 0
+	}
 	if s.sendCount >= firstFastSendCount {
 		interval *= sendSlowFactor
 	}
-	return time.Duration(interval * float64(time.Second))
+	return interval
 }
 
 func NewSender(cfg *config.Config, store *common.Store, mon *monitor.Monitor) *Sender {
@@ -48,13 +58,14 @@ func NewSender(cfg *config.Config, store *common.Store, mon *monitor.Monitor) *S
 }
 
 func (s *Sender) Start(ctx context.Context) {
-	for {
+	for ctx.Err() == nil {
+		s.connect(ctx)
+		retry := time.NewTimer(3 * time.Second)
 		select {
 		case <-ctx.Done():
+			retry.Stop()
 			return
-		default:
-			s.connect(ctx)
-			time.Sleep(3 * time.Second)
+		case <-retry.C:
 		}
 	}
 }
@@ -63,203 +74,202 @@ func (s *Sender) connect(ctx context.Context) {
 	addr := net.JoinHostPort(s.cfg.Server, fmt.Sprintf("%d", s.cfg.Port))
 	slog.Info("Connecting to server", "addr", addr)
 
-	conn, err := net.DialTimeout("tcp", addr, 30*time.Second)
+	dialer := net.Dialer{Timeout: connectionTimeout, KeepAlive: 30 * time.Second}
+	conn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		slog.Error("Connect failed", "err", err)
 		return
 	}
 	defer conn.Close()
-
-	// 启用 TCP Keepalive，防止 Docker conntrack 清理空闲连接
-	if tcpConn, ok := conn.(*net.TCPConn); ok {
-		tcpConn.SetKeepAlive(true)
-		tcpConn.SetKeepAlivePeriod(30 * time.Second)
-	}
-
-	if !s.handleAuth(conn) {
-		return
-	}
-
 	childCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	stopClose := context.AfterFunc(childCtx, func() { conn.Close() })
+	defer stopClose()
 
-	err = s.handleMonitorConfig(childCtx, conn)
-	if err != nil {
+	reader := bufio.NewReader(conn)
+	conn.SetDeadline(time.Now().Add(connectionTimeout))
+	if !s.handleAuth(conn, reader) {
+		return
+	}
+	if err := s.handleMonitorConfig(childCtx, conn, reader); err != nil {
 		slog.Error("Handle monitor config failed", "err", err)
 		return
 	}
+	conn.SetDeadline(time.Time{})
 
-	// 后台读取：及时检测服务端断开连接
+	// Keep using the same reader, including any bytes read ahead during metadata.
 	go func() {
-		buf := make([]byte, 512)
-		for {
-			_, err := conn.Read(buf)
-			if err != nil {
-				slog.Warn("Server connection read error, triggering reconnect", "err", err)
-				cancel()
-				return
-			}
+		if _, err := io.Copy(io.Discard, reader); err != nil {
+			slog.Warn("Server connection read error, triggering reconnect", "err", err)
 		}
+		cancel()
 	}()
-
 	s.sendStatusLoop(childCtx, conn)
 }
 
-func (s *Sender) handleAuth(conn net.Conn) bool {
-	buf := make([]byte, 1024)
-	n, err := conn.Read(buf)
-	if err != nil || !strings.Contains(string(buf[:n]), "Authentication required") {
+// readLine limits total consumed bytes, including discarded/malformed records.
+// ReadSlice bounds each read; a partial line is never parsed as a full record.
+func readLine(conn net.Conn, reader *bufio.Reader, remaining *int, idle time.Duration) (string, error) {
+	var line []byte
+	for {
+		if idle > 0 {
+			if err := conn.SetReadDeadline(time.Now().Add(idle)); err != nil {
+				return "", err
+			}
+		}
+		fragment, err := reader.ReadSlice('\n')
+		*remaining -= len(fragment)
+		if *remaining < 0 {
+			return "", fmt.Errorf("protocol metadata exceeds 1 MiB")
+		}
+		line = append(line, fragment...)
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		return string(line), err
+	}
+}
+
+func (s *Sender) handleAuth(conn net.Conn, reader *bufio.Reader) bool {
+	remaining := maxMetadataBytes
+	line, err := readLine(conn, reader, &remaining, 0)
+	if err != nil || !strings.Contains(line, "Authentication required") {
 		slog.Error("Auth requirement check failed", "err", err)
 		return false
 	}
-
-	_, err = conn.Write([]byte(s.cfg.User + ":" + s.cfg.Password + "\n"))
-	if err != nil {
+	if _, err := io.WriteString(conn, s.cfg.User+":"+s.cfg.Password+"\n"); err != nil {
 		slog.Error("Send auth failed", "err", err)
 		return false
 	}
-
-	n, err = conn.Read(buf)
-	if err != nil || !strings.Contains(string(buf[:n]), "Authentication successful") {
-		slog.Error("Auth failed", "response", string(buf[:n]), "err", err)
+	line, err = readLine(conn, reader, &remaining, 0)
+	if err != nil || !strings.Contains(line, "Authentication successful") {
+		slog.Error("Auth failed", "response", line, "err", err)
 		return false
 	}
-
 	slog.Info("Authentication successful")
 	return true
 }
 
-func (s *Sender) handleMonitorConfig(ctx context.Context, conn net.Conn) error {
-	buf := make([]byte, 1024)
-	n, err := conn.Read(buf)
+func (s *Sender) handleMonitorConfig(ctx context.Context, conn net.Conn, reader *bufio.Reader) error {
+	defer conn.SetReadDeadline(time.Time{})
+	if err := conn.SetReadDeadline(time.Now().Add(connectionTimeout)); err != nil {
+		return err
+	}
+	remaining := maxMetadataBytes
+	mode, err := readLine(conn, reader, &remaining, 0)
 	if err != nil {
 		return err
 	}
-	data := string(buf[:n])
-
-	if strings.Contains(data, "IPv4") {
-		// checkIP = 6 (ignoring as we check both in background)
-	} else if strings.Contains(data, "IPv6") {
-		// checkIP = 4
-	} else {
+	if !strings.Contains(mode, "IPv4") && !strings.Contains(mode, "IPv6") {
 		return fmt.Errorf("unknown connection mode")
 	}
 
-	s.store.Update(func(st *common.Store) {
-		// Stop existing custom monitors
-		for _, ms := range st.MonitorServers {
-			close(ms.Stop)
+	servers := make(map[string]*common.MonitorServer)
+	for {
+		line, err := readLine(conn, reader, &remaining, metadataIdle)
+		if err != nil {
+			var timeout net.Error
+			if errors.As(err, &timeout) && timeout.Timeout() {
+				break // No count/terminator exists; discard any incomplete final record.
+			}
+			return err
 		}
-		st.MonitorServers = make(map[string]*common.MonitorServer)
-	})
-
-	lines := strings.Split(data, "\n")
-	for _, line := range lines {
-		if strings.Contains(line, "monitor") && strings.Contains(line, "{") {
-			start := strings.Index(line, "{")
-			end := strings.LastIndex(line, "}") + 1
-			if start == -1 || end <= start {
-				continue
-			}
-
-			var cfg struct {
-				Name     string `json:"name"`
-				Type     string `json:"type"`
-				Host     string `json:"host"`
-				Interval int    `json:"interval"`
-			}
-			if err := json.Unmarshal([]byte(line[start:end]), &cfg); err != nil {
-				continue
-			}
-
-			ms := &common.MonitorServer{
-				Type:     cfg.Type,
-				Host:     cfg.Host,
-				Interval: cfg.Interval,
-				Stop:     make(chan struct{}),
-			}
-			s.store.Update(func(st *common.Store) {
-				st.MonitorServers[cfg.Name] = ms
-			})
-			go s.monitor.StartCustomMonitor(ctx, cfg.Name, ms)
+		if !strings.Contains(line, "monitor") {
+			continue
+		}
+		start, end := strings.IndexByte(line, '{'), strings.LastIndexByte(line, '}')+1
+		if start < 0 || end <= start {
+			continue
+		}
+		var cfg struct {
+			Name     string `json:"name"`
+			Type     string `json:"type"`
+			Host     string `json:"host"`
+			Interval int    `json:"interval"`
+		}
+		if err := json.Unmarshal([]byte(line[start:end]), &cfg); err != nil {
+			continue
+		}
+		servers[cfg.Name] = &common.MonitorServer{
+			Type: cfg.Type, Host: cfg.Host, Interval: cfg.Interval, Stop: make(chan struct{}),
 		}
 	}
 
+	s.store.Update(func(st *common.Store) {
+		for _, ms := range st.MonitorServers {
+			close(ms.Stop)
+		}
+		st.MonitorServers = servers
+	})
+	for name, ms := range servers {
+		go s.monitor.StartCustomMonitor(ctx, name, ms)
+	}
 	return nil
 }
 
 func (s *Sender) sendStatusLoop(ctx context.Context, conn net.Conn) {
-	ticker := time.NewTicker(s.nextInterval())
-	defer ticker.Stop()
+	s.sendStatusLoopWithIntervals(ctx, conn, s.nextInterval, heartbeatInterval)
+}
 
+// Both protocol commands are emitted by this loop. Heartbeats reset on every
+// successful write, while the status timer retains its independent cadence.
+func (s *Sender) sendStatusLoopWithIntervals(ctx context.Context, conn net.Conn, nextInterval func() time.Duration, heartbeat time.Duration) {
+	interval := nextInterval()
+	if interval <= 0 || heartbeat <= 0 {
+		slog.Error("Invalid sender interval")
+		return
+	}
+	statusTimer := time.NewTimer(interval)
+	defer statusTimer.Stop()
+	heartbeatTimer := time.NewTimer(heartbeat)
+	defer heartbeatTimer.Stop()
 	for {
+		var line string
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-statusTimer.C:
 			s.sendCount++
-			ticker.Reset(s.nextInterval())
-
-			status := s.buildStatus()
-			data, err := json.Marshal(status)
+			statusTimer.Reset(nextInterval())
+			data, err := json.Marshal(s.buildStatus())
 			if err != nil {
 				slog.Error("Marshal status failed", "err", err)
 				continue
 			}
-
-			slog.Debug("Sending update", "data", string(data))
-
-			conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
-			_, err = conn.Write([]byte("update " + string(data) + "\n"))
-			if err != nil {
-				slog.Error("Send status failed", "err", err)
-				return
-			}
+			line = "update " + string(data) + "\n"
+		case <-heartbeatTimer.C:
+			line = "pong off\n"
 		}
+		conn.SetWriteDeadline(time.Now().Add(connectionTimeout))
+		if _, err := io.WriteString(conn, line); err != nil {
+			slog.Error("Send failed", "err", err)
+			return
+		}
+		heartbeatTimer.Reset(heartbeat)
 	}
 }
 
 func (s *Sender) buildStatus() common.ServerStatus {
-	s.store.RLock()
-	status := s.store
-	s.store.RUnlock()
-
 	custom := s.monitor.GetCustomMonitorData()
-
+	s.store.RLock()
+	defer s.store.RUnlock()
+	status := s.store
 	return common.ServerStatus{
 		Uptime:      status.Uptime,
 		Load1:       jsoniter.Number(fmt.Sprintf("%.2f", status.Load1)),
 		Load5:       jsoniter.Number(fmt.Sprintf("%.2f", status.Load5)),
 		Load15:      jsoniter.Number(fmt.Sprintf("%.2f", status.Load15)),
-		MemoryTotal: status.MemoryTotal,
-		MemoryUsed:  status.MemoryUsed,
-		SwapTotal:   status.SwapTotal,
-		SwapUsed:    status.SwapUsed,
-		HddTotal:    status.HddTotal,
-		HddUsed:     status.HddUsed,
-		CPU:         jsoniter.Number(fmt.Sprintf("%.1f", status.CPU)),
-		CPUCores:    status.CPUCores,
-		CPUModel:    status.CPUModel,
-		OS:          status.OS,
-		NetworkRx:   status.NetworkRx,
-		NetworkTx:   status.NetworkTx,
-		NetworkIn:   status.NetworkIn,
-		NetworkOut:  status.NetworkOut,
-		Online4:     status.Online4,
-		Online6:     status.Online6,
-		PingCU:      status.PingCU,
-		PingCM:      status.PingCM,
-		PingCT:      status.PingCT,
-		TimeCU:      status.TimeCU,
-		TimeCT:      status.TimeCT,
-		TimeCM:      status.TimeCM,
-		TCP:         status.TCP,
-		UDP:         status.UDP,
-		Process:     status.Process,
-		Thread:      status.Thread,
-		IoRead:      status.IoRead,
-		IoWrite:     status.IoWrite,
-		Custom:      custom,
+		MemoryTotal: status.MemoryTotal, MemoryUsed: status.MemoryUsed,
+		SwapTotal: status.SwapTotal, SwapUsed: status.SwapUsed,
+		HddTotal: status.HddTotal, HddUsed: status.HddUsed,
+		CPU:      jsoniter.Number(fmt.Sprintf("%.1f", status.CPU)),
+		CPUCores: status.CPUCores, CPUModel: status.CPUModel, OS: status.OS,
+		NetworkRx: status.NetworkRx, NetworkTx: status.NetworkTx,
+		NetworkIn: status.NetworkIn, NetworkOut: status.NetworkOut,
+		Online4: status.Online4, Online6: status.Online6,
+		PingCU: status.PingCU, PingCM: status.PingCM, PingCT: status.PingCT,
+		TimeCU: status.TimeCU, TimeCT: status.TimeCT, TimeCM: status.TimeCM,
+		TCP: status.TCP, UDP: status.UDP, Process: status.Process, Thread: status.Thread,
+		IoRead: status.IoRead, IoWrite: status.IoWrite, Custom: custom,
 	}
-
 }
