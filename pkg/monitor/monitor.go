@@ -2,15 +2,15 @@ package monitor
 
 import (
 	"context"
-	"crypto/tls"
-	"fmt"
-	"log/slog"
+	"errors"
 	"net"
-	"net/http"
+	"net/netip"
 	"net/url"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"ServiceStatus/pkg/common"
@@ -25,165 +25,87 @@ type Monitor struct {
 }
 
 func NewMonitor(cfg *config.Config, store *common.Store) *Monitor {
-	return &Monitor{
-		cfg:         cfg,
-		store:       store,
-		lookupIP:    net.DefaultResolver.LookupIP,
-		dialContext: (&net.Dialer{}).DialContext,
-	}
-}
-
-// msRoundUp 将耗时舍入到毫秒，并保证成功探测至少为 1ms，
-// 避免 <1ms 的快速连接(如命中本机加速/代理)被 int 截断显示为 0ms。
-func msRoundUp(d time.Duration) int {
-	ms := d.Round(time.Millisecond).Milliseconds()
-	if ms < 1 {
-		ms = 1
-	}
-	return int(ms)
+	return &Monitor{cfg: cfg, store: store, lookupIP: net.DefaultResolver.LookupIP, dialContext: (&net.Dialer{}).DialContext}
 }
 
 func (m *Monitor) Start(ctx context.Context) {
 	go m.pingWorker(ctx, m.cfg.CU, "CU", m.cfg.ProbePort)
 	go m.pingWorker(ctx, m.cfg.CT, "CT", m.cfg.ProbePort)
 	go m.pingWorker(ctx, m.cfg.CM, "CM", m.cfg.ProbePort)
-	go m.networkCheckWorker(ctx)
 }
 
-func (m *Monitor) networkCheckWorker(ctx context.Context) {
-	ticker := time.NewTicker(150 * time.Second)
-	defer ticker.Stop()
-
-	check := func() {
-		if ctx.Err() != nil {
-			return
-		}
-		o4 := m.checkNetwork(ctx, 4)
-		if ctx.Err() != nil {
-			return
-		}
-		o6 := m.checkNetwork(ctx, 6)
-		if ctx.Err() != nil {
-			return
-		}
-		m.store.Update(func(s *common.Store) {
-			if ctx.Err() != nil {
-				return
-			}
-			s.Online4 = o4
-			s.Online6 = o6
-		})
+func (m *Monitor) preferredFamily() string {
+	switch strings.ToLower(m.cfg.ProbeProtocolPrefer) {
+	case "ip4", "ipv4":
+		return "ip4"
+	case "ip6", "ipv6":
+		return "ip6"
+	default:
+		return "ip"
 	}
+}
 
-	check() // Initial check
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			check()
+// A refused connection still proves the carrier endpoint answered. On
+// Windows the native socket error is WSAECONNREFUSED (10061).
+func (m *Monitor) ping(ctx context.Context, host, port string) int {
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	if net.ParseIP(host) == nil && !strings.Contains(host, ":") {
+		if ips, err := m.lookupIP(ctx, m.preferredFamily(), host); err == nil && len(ips) > 0 {
+			host = ips[0].String()
 		}
 	}
+	if ctx.Err() != nil {
+		return -1
+	}
+	start := time.Now()
+	conn, err := m.dialContext(ctx, "tcp", net.JoinHostPort(host, port))
+	delay := int(time.Since(start).Milliseconds())
+	if conn != nil {
+		conn.Close()
+	}
+	if err == nil || errors.Is(err, syscall.ECONNREFUSED) || (runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(10061))) {
+		return delay
+	}
+	return -1
 }
 
 func (m *Monitor) pingWorker(ctx context.Context, host, mark string, port int) {
-	const historyLen = 64
-	history := make([]int, 0, historyLen)
-	lostCount := 0
 	interval, err := config.IntervalDuration(m.cfg.Interval)
 	if err != nil {
 		interval = time.Second
 	}
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		default:
-		}
-
-		attemptCtx, cancel := context.WithTimeout(ctx, time.Second)
-		ip, err := m.resolveIP(attemptCtx, host)
+	var history [100]bool
+	pos, count, lost := 0, 0, 0
+	for ctx.Err() == nil {
+		delay := m.ping(ctx, host, strconv.Itoa(port))
 		if ctx.Err() != nil {
-			cancel()
 			return
 		}
-		if err != nil {
-			slog.Error("Ping resolve failed", "mark", mark, "host", host, "err", err)
-			ip = host
+		if history[pos] {
+			lost--
 		}
-
-		if len(history) >= historyLen {
-			if history[0] == 0 {
-				lostCount--
+		history[pos] = delay < 0
+		if history[pos] {
+			lost++
+		}
+		pos = (pos + 1) % len(history)
+		count = min(count+1, len(history))
+		ready := count >= min(31, len(history))
+		loss := float64(lost) * 100 / float64(count)
+		m.store.Update(func(s *common.Store) {
+			if ctx.Err() != nil {
+				return
 			}
-			history = history[1:]
-		}
-
-		start := time.Now()
-		conn, err := m.dialContext(attemptCtx, "tcp", net.JoinHostPort(ip, strconv.Itoa(port)))
-		cancel()
-		if ctx.Err() != nil {
-			if conn != nil {
-				conn.Close()
+			switch mark {
+			case "CU":
+				s.TimeCU, s.PingCU, s.PingCUReady = delay, loss, ready
+			case "CT":
+				s.TimeCT, s.PingCT, s.PingCTReady = delay, loss, ready
+			case "CM":
+				s.TimeCM, s.PingCM, s.PingCMReady = delay, loss, ready
 			}
-			return
-		}
-		if err != nil {
-			lostCount++
-			history = append(history, 0)
-			m.store.Update(func(s *common.Store) {
-				if ctx.Err() != nil {
-					return
-				}
-				if mark == "CU" {
-					s.TimeCU = 0
-				}
-				if mark == "CM" {
-					s.TimeCM = 0
-				}
-				if mark == "CT" {
-					s.TimeCT = 0
-				}
-			})
-		} else {
-			conn.Close()
-			delay := msRoundUp(time.Since(start))
-			history = append(history, 1)
-			m.store.Update(func(s *common.Store) {
-				if ctx.Err() != nil {
-					return
-				}
-				if mark == "CU" {
-					s.TimeCU = delay
-				}
-				if mark == "CM" {
-					s.TimeCM = delay
-				}
-				if mark == "CT" {
-					s.TimeCT = delay
-				}
-			})
-		}
-
-		if len(history) > historyLen/2 {
-			rate := float64(lostCount) / float64(len(history)) * 100
-			m.store.Update(func(s *common.Store) {
-				if ctx.Err() != nil {
-					return
-				}
-				if mark == "CU" {
-					s.PingCU = rate
-				}
-				if mark == "CM" {
-					s.PingCM = rate
-				}
-				if mark == "CT" {
-					s.PingCT = rate
-				}
-			})
-		}
-
+		})
 		if !waitInterval(ctx, interval) {
 			return
 		}
@@ -201,213 +123,34 @@ func waitInterval(ctx context.Context, interval time.Duration) bool {
 	}
 }
 
-func (m *Monitor) resolveIP(ctx context.Context, host string) (string, error) {
-	if net.ParseIP(host) != nil || strings.Contains(host, ":") {
-		return host, nil
+// StartNetworkCheck runs for one authenticated session and address family.
+func (m *Monitor) StartNetworkCheck(ctx context.Context, version int) {
+	if version != 4 && version != 6 {
+		return
 	}
-	prefer := strings.ToLower(m.cfg.ProbeProtocolPrefer)
-	ips, err := m.lookupIP(ctx, prefer, host)
-	if err != nil {
-		return "", err
-	}
-	if len(ips) == 0 {
-		return "", fmt.Errorf("no IP addresses for %q", host)
-	}
-	return ips[0].String(), nil
-}
-
-func (m *Monitor) StartCustomMonitor(ctx context.Context, name string, ms *common.MonitorServer) {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	go func() {
-		select {
-		case <-ctx.Done():
-		case <-ms.Stop:
-			cancel()
-		}
-	}()
-
-	const historyLen = 64
-	history := make([]int, 0, historyLen)
-	lostCount := 0
-	// Server intervals are whole seconds. Guard the conversion as well as zero.
-	userInterval := time.Second
-	if ms.Interval > 0 && int64(ms.Interval) <= int64((1<<63-1)/time.Second) {
-		userInterval = time.Duration(ms.Interval) * time.Second
-	}
-
-	for {
-		select {
-		case <-ctx.Done():
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		online := m.checkNetwork(ctx, version)
+		if ctx.Err() != nil {
 			return
-		case <-ms.Stop:
-			return
-		default:
 		}
-
-		if len(history) >= historyLen {
-			if history[0] == 0 {
-				lostCount--
+		m.store.Update(func(s *common.Store) {
+			if ctx.Err() != nil {
+				return
 			}
-			history = history[1:]
-		}
-
-		success, dns, conn, down := m.monitorCheck(ctx, ms.Type, ms.Host)
-		if success {
-			history = append(history, 1)
-		} else {
-			lostCount++
-			history = append(history, 0)
-		}
-
-		// Publish metrics under the same Store lock used by status readers.
-		// Probes above can block on the network and must stay outside this lock.
-		m.store.Update(func(_ *common.Store) {
-			if success {
-				ms.DnsTime = dns
-				ms.ConnectTime = conn
-				ms.DownloadTime = down
+			if version == 4 {
+				s.Online4, s.Online4Ready = online, true
 			} else {
-				ms.DnsTime = 0
-				ms.ConnectTime = 0
-				ms.DownloadTime = 0
-			}
-			if len(history) > 5 {
-				ms.OnlineRate = 1 - float64(lostCount)/float64(len(history))
+				s.Online6, s.Online6Ready = online, true
 			}
 		})
-
-		if !waitInterval(ctx, userInterval) {
+		select {
+		case <-ctx.Done():
 			return
+		case <-ticker.C:
 		}
 	}
-}
-
-func (m *Monitor) monitorCheck(ctx context.Context, protocol, host string) (bool, int, int, int) {
-	switch protocol {
-	case "http", "https":
-		return m.monitorHTTP(ctx, protocol, host)
-	case "tcp":
-		return m.monitorTCP(ctx, host)
-	default:
-		return false, 0, 0, 0
-	}
-}
-
-func (m *Monitor) monitorHTTP(ctx context.Context, protocol, host string) (bool, int, int, int) {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	target, err := url.Parse(host)
-	if err != nil || target.Scheme != protocol || target.Hostname() == "" {
-		return false, 0, 0, 0
-	}
-	start := time.Now()
-	if _, err := m.resolveIP(ctx, target.Hostname()); err != nil {
-		return false, 0, 0, 0
-	}
-	dnsTime := msRoundUp(time.Since(start))
-
-	transport := &http.Transport{
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-		DialContext: func(dialCtx context.Context, network, address string) (net.Conn, error) {
-			host, _, err := net.SplitHostPort(address)
-			if err != nil {
-				return nil, err
-			}
-			// Leave literals (including scoped IPv6) alone. Keep hostnames so
-			// the dialer can try all matching addresses, including redirects.
-			if net.ParseIP(host) == nil && !strings.Contains(host, ":") {
-				switch strings.ToLower(m.cfg.ProbeProtocolPrefer) {
-				case "ip4":
-					network = "tcp4"
-				case "ip6":
-					network = "tcp6"
-				}
-			}
-			return m.dialContext(dialCtx, network, address)
-		},
-	}
-	defer transport.CloseIdleConnections()
-	client := &http.Client{Timeout: 5 * time.Second, Transport: transport}
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
-	if err != nil {
-		return false, dnsTime, 0, 0
-	}
-
-	start = time.Now()
-	resp, err := client.Do(request)
-	if err != nil {
-		return false, dnsTime, 0, 0
-	}
-	defer resp.Body.Close()
-	roundTrip := msRoundUp(time.Since(start))
-
-	code := resp.StatusCode
-	if code >= 200 && code < 400 || code == 401 {
-		return true, dnsTime, roundTrip, roundTrip
-	}
-	return false, dnsTime, roundTrip, 0
-}
-
-func parseTCPHostPort(target string) (host, port string, err error) {
-	host, port, err = net.SplitHostPort(target)
-	if err != nil {
-		return "", "", err
-	}
-	if host == "" || port == "" {
-		return "", "", fmt.Errorf("TCP target requires a host and port")
-	}
-	for _, digit := range port {
-		if digit < '0' || digit > '9' {
-			return "", "", fmt.Errorf("TCP port must be numeric")
-		}
-	}
-	number, err := strconv.Atoi(port)
-	if err != nil || number < 1 || number > 65535 {
-		return "", "", fmt.Errorf("TCP port must be between 1 and 65535")
-	}
-	return host, port, nil
-}
-
-func (m *Monitor) monitorTCP(ctx context.Context, target string) (bool, int, int, int) {
-	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
-	defer cancel()
-	host, port, err := parseTCPHostPort(target)
-	if err != nil {
-		return false, 0, 0, 0
-	}
-
-	start := time.Now()
-	ip, err := m.resolveIP(ctx, host)
-	if err != nil {
-		return false, 0, 0, 0
-	}
-	dnsTime := msRoundUp(time.Since(start))
-
-	start = time.Now()
-	dialer := net.Dialer{Timeout: 6 * time.Second}
-	conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(ip, port))
-	if err != nil {
-		return false, dnsTime, 0, 0
-	}
-	defer conn.Close()
-	stopClose := context.AfterFunc(ctx, func() { conn.Close() })
-	defer stopClose()
-	deadline, _ := ctx.Deadline()
-	if err := conn.SetDeadline(deadline); err != nil {
-		return false, dnsTime, 0, 0
-	}
-	connectTime := msRoundUp(time.Since(start))
-
-	start = time.Now()
-	if _, err := conn.Write([]byte("GET / HTTP/1.2\r\n\r\n")); err != nil {
-		return false, dnsTime, connectTime, 0
-	}
-	buf := make([]byte, 1024)
-	if n, err := conn.Read(buf); err != nil || n == 0 {
-		return false, dnsTime, connectTime, 0
-	}
-	return true, dnsTime, connectTime, msRoundUp(time.Since(start))
 }
 
 func (m *Monitor) CheckNetwork(version int) bool {
@@ -415,65 +158,195 @@ func (m *Monitor) CheckNetwork(version int) bool {
 }
 
 func (m *Monitor) checkNetwork(ctx context.Context, version int) bool {
-	// 直接使用 IP 字面量（阿里 DNS 任播地址 223.5.5.5 / 2400:3200::1）
-	// 作为探测目标，绕开域名解析不一致的问题（如 captive.apple.com 的
-	// AAAA 记录按地区/CDN 边缘时有时无，导致 v6 探测不可靠）。
-	host := "223.5.5.5"
-	network := "tcp4"
-	if version == 6 {
-		host = "2400:3200::1"
-		network = "tcp6"
+	if version != 4 && version != 6 {
+		return false
 	}
-	// 强制指定 IP 协议栈（tcp4/tcp6）探测，避免仅单栈可达的机器被误判。
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	conn, err := m.dialContext(ctx, network, net.JoinHostPort(host, "80"))
+	family := strconv.Itoa(version)
+	ips, err := m.resolve(ctx, "ip"+family, "ipv"+family+".google.com", 2*time.Second)
 	if err != nil {
 		return false
 	}
+	for _, ip := range ips {
+		if ctx.Err() != nil {
+			return false
+		}
+		if m.connect(ctx, "tcp"+family, net.JoinHostPort(ip.String(), "80"), 2*time.Second) >= 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Monitor) resolve(ctx context.Context, network, host string, timeout time.Duration) ([]net.IP, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return m.lookupIP(ctx, network, host)
+}
+
+// Measure TCP establishment alone, excluding DNS, unsuccessful candidates,
+// TLS and application responses. Each address gets its own timeout.
+func (m *Monitor) connect(ctx context.Context, network, address string, timeout time.Duration) int {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	start := time.Now()
+	conn, err := m.dialContext(ctx, network, address)
+	elapsed := time.Since(start)
+	if err != nil {
+		return -1
+	}
 	conn.Close()
-	return true
+	return int(elapsed.Milliseconds())
+}
+
+func monitorTarget(kind, target string) (host, port string, ok bool) {
+	switch kind {
+	case "tcp":
+		if len(target) >= 6 && strings.EqualFold(target[:6], "tcp://") {
+			target = strings.TrimRight(target[6:], "/")
+		}
+		i := strings.LastIndexByte(target, ':')
+		if i < 1 {
+			return "", "", false
+		}
+		host, port = target[:i], strings.TrimSpace(target[i+1:])
+		if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+			host = host[1 : len(host)-1]
+		}
+	case "http", "https":
+		// Only a leading scheme introduces an authority. A URL embedded in
+		// the path, query or fragment must not hide a scheme-less host.
+		prefix, _, hasScheme := strings.Cut(target, "://")
+		if !strings.HasPrefix(target, "//") && (!hasScheme || strings.ContainsAny(prefix, "/?#")) {
+			target = "//" + target
+		}
+		// Probes only use host:port. Invalid escapes in ignored URL parts
+		// must not reject an otherwise reachable target.
+		authorityStart := strings.Index(target, "//") + 2
+		if end := strings.IndexAny(target[authorityStart:], "/?#"); end >= 0 {
+			target = target[:authorityStart+end]
+		}
+		if at := strings.LastIndexByte(target[authorityStart:], '@'); at >= 0 {
+			target = target[:authorityStart] + target[authorityStart+at+1:]
+		}
+		u, err := url.Parse(target)
+		if err != nil {
+			return "", "", false
+		}
+		host, port = u.Hostname(), u.Port()
+		if port == "" {
+			port = "80"
+			if kind == "https" {
+				port = "443"
+			}
+		}
+	default:
+		return "", "", false
+	}
+	number, err := strconv.Atoi(port)
+	if err != nil || number < 1 || number > 65535 || host == "" {
+		return "", "", false
+	}
+	return host, strconv.Itoa(number), true
+}
+
+func (m *Monitor) monitorLatency(ctx context.Context, kind, target string) int {
+	host, port, ok := monitorTarget(kind, target)
+	if !ok || ctx.Err() != nil {
+		return -1
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return m.connect(ctx, "tcp", net.JoinHostPort(ip.String(), port), time.Second)
+	}
+	ips, err := m.resolve(ctx, "ip", host, time.Second)
+	if err != nil {
+		return -1
+	}
+	prefer := m.preferredFamily()
+	if prefer != "ip" {
+		want4 := prefer == "ip4"
+		sort.SliceStable(ips, func(i, j int) bool { return (ips[i].To4() != nil) == want4 && (ips[j].To4() != nil) != want4 })
+	}
+	for _, ip := range ips {
+		if ctx.Err() != nil {
+			return -1
+		}
+		if delay := m.connect(ctx, "tcp", net.JoinHostPort(ip.String(), port), time.Second); delay >= 0 {
+			return delay
+		}
+	}
+	return -1
+}
+
+func (m *Monitor) StartCustomMonitor(ctx context.Context, name string, ms *common.MonitorServer) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if ms.Stop != nil {
+		go func() {
+			select {
+			case <-ctx.Done():
+			case <-ms.Stop:
+				cancel()
+			}
+		}()
+	}
+	interval := time.Second
+	if ms.Interval > 0 && int64(ms.Interval) <= int64((1<<63-1)/time.Second) {
+		interval = time.Duration(ms.Interval) * time.Second
+	}
+	// Check the registration under the store lock both before probing and
+	// before publishing: a reconnect can reuse the same display name.
+	active := func() bool {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-ms.Stop:
+			return false
+		default:
+			return m.store.MonitorServers[name] == ms
+		}
+	}
+	for {
+		m.store.RLock()
+		current := active()
+		m.store.RUnlock()
+		if !current {
+			return
+		}
+		latency := m.monitorLatency(ctx, ms.Type, ms.Host)
+		m.store.Update(func(s *common.Store) {
+			current = active()
+			if !current {
+				return
+			}
+			switch {
+			case latency < 0:
+				ms.Result = "failed"
+			case latency == 0:
+				ms.Result = "0ms"
+			default:
+				ms.Result = strconv.Itoa(latency)
+			}
+		})
+		if !current || !waitInterval(ctx, interval) {
+			return
+		}
+	}
 }
 
 func (m *Monitor) GetCustomMonitorData() string {
 	m.store.RLock()
 	defer m.store.RUnlock()
-
-	type MonItem struct {
-		Name string  `json:"name"`
-		Dns  int     `json:"dns"`
-		Conn int     `json:"conn"`
-		Down int     `json:"down"`
-		Rate float64 `json:"rate"`
+	names := make([]string, 0, len(m.store.MonitorServers))
+	for name := range m.store.MonitorServers {
+		names = append(names, name)
 	}
-
-	var items []MonItem
-	for name, ms := range m.store.MonitorServers {
-		items = append(items, MonItem{
-			Name: name,
-			Dns:  ms.DnsTime,
-			Conn: ms.ConnectTime,
-			Down: ms.DownloadTime,
-			Rate: ms.OnlineRate * 100,
-		})
-	}
-
-	if len(items) == 0 {
-		return ""
-	}
-
-	// 上游服务端前端(web/js/app.js parseCustom)只解析 name=ms;name=ms 格式，
-	// 与 Python 客户端 array['custom'] = ';'.join(f"{k}={v}") 保持一致。
-	// 使用连接往返耗时(ConnectTime)作为探测延迟；未成功探测时为 0。
-	sort.Slice(items, func(i, j int) bool { return items[i].Name < items[j].Name })
-
-	parts := make([]string, 0, len(items))
-	for _, it := range items {
-		latency := it.Conn
-		if latency < 0 {
-			latency = 0
+	sort.Strings(names)
+	for i, name := range names {
+		result := m.store.MonitorServers[name].Result
+		if result == "" {
+			result = "pending"
 		}
-		parts = append(parts, fmt.Sprintf("%s=%d", it.Name, latency))
+		names[i] = name + "=" + result
 	}
-	return strings.Join(parts, ";")
+	return strings.Join(names, ";")
 }

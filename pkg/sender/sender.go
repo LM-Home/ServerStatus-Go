@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"strings"
 	"time"
@@ -23,14 +24,15 @@ type Sender struct {
 	cfg       *config.Config
 	store     *common.Store
 	monitor   *monitor.Monitor
-	statusCh  chan common.ServerStatus
+	started   time.Time
 	sendCount int
 }
 
 const (
 	firstFastSendCount = 60
 	sendSlowFactor     = 5
-	heartbeatInterval  = 10 * time.Second
+	heartbeatInterval  = 5 * time.Second
+	sampleGrace        = 20 * time.Second
 	metadataIdle       = 100 * time.Millisecond
 	maxMetadataBytes   = 1 << 20
 	connectionTimeout  = 30 * time.Second
@@ -50,16 +52,24 @@ func (s *Sender) nextInterval() time.Duration {
 
 func NewSender(cfg *config.Config, store *common.Store, mon *monitor.Monitor) *Sender {
 	return &Sender{
-		cfg:      cfg,
-		store:    store,
-		monitor:  mon,
-		statusCh: make(chan common.ServerStatus, 10),
+		cfg:     cfg,
+		store:   store,
+		monitor: mon,
+		started: time.Now(),
 	}
 }
 
 func (s *Sender) Start(ctx context.Context) {
+	interval, err := config.IntervalDuration(s.cfg.Interval)
+	if err != nil {
+		slog.Error("Invalid collection interval", "err", err)
+		return
+	}
 	for ctx.Err() == nil {
-		s.connect(ctx)
+		// Don't reconnect a stalled sampler and falsely mark this node online.
+		if _, stalled := s.sampleState(interval); !stalled {
+			s.connect(ctx)
+		}
 		retry := time.NewTimer(3 * time.Second)
 		select {
 		case <-ctx.Done():
@@ -68,6 +78,18 @@ func (s *Sender) Start(ctx context.Context) {
 		case <-retry.C:
 		}
 	}
+}
+
+func (s *Sender) sampleState(interval time.Duration) (ready, stalled bool) {
+	s.store.RLock()
+	last := s.store.LastCollected
+	s.store.RUnlock()
+	ready = !last.IsZero()
+	if !ready {
+		// Reconnecting must not restart the wait for the first sample.
+		last = s.started
+	}
+	return ready, time.Since(last) > interval+sampleGrace
 }
 
 func (s *Sender) connect(ctx context.Context) {
@@ -170,52 +192,98 @@ func (s *Sender) handleMonitorConfig(ctx context.Context, conn net.Conn, reader 
 	return s.handleMonitorConfigWithTimeouts(ctx, conn, reader, connectionTimeout, metadataIdle)
 }
 
+type monitorConfig struct {
+	Name     string `json:"name"`
+	Type     string `json:"type"`
+	Host     string `json:"host"`
+	Interval int    `json:"interval"`
+}
+
+// Reserve explicit names such as "web (2)" before numbering duplicate names.
+func monitorServers(configs []monitorConfig) map[string]*common.MonitorServer {
+	reserved := make(map[string]int, len(configs))
+	for _, cfg := range configs {
+		reserved[cfg.Name] = 0
+	}
+	servers := make(map[string]*common.MonitorServer, len(configs))
+	for _, cfg := range configs {
+		name := cfg.Name
+		n := reserved[name] + 1
+		for n > 1 {
+			name = fmt.Sprintf("%s (%d)", cfg.Name, n)
+			if _, exists := reserved[name]; !exists {
+				reserved[name] = 1
+				break
+			}
+			n++
+		}
+		reserved[cfg.Name] = n
+		servers[name] = &common.MonitorServer{
+			Type: cfg.Type, Host: cfg.Host, Interval: cfg.Interval, Stop: make(chan struct{}),
+		}
+	}
+	return servers
+}
+
 func (s *Sender) handleMonitorConfigWithTimeouts(ctx context.Context, conn net.Conn, reader *bufio.Reader, total, idle time.Duration) error {
-	defer conn.SetReadDeadline(time.Time{})
+	defer conn.SetDeadline(time.Time{})
 	overall := time.Now().Add(total)
 	remaining := maxMetadataBytes
 	mode, err := readLine(conn, reader, &remaining, 0, overall)
 	if err != nil {
 		return err
 	}
-	if !strings.Contains(mode, "IPv4") && !strings.Contains(mode, "IPv6") {
+	mode = strings.Trim(mode, "\x00\r\n")
+	var checkIP int
+	switch mode {
+	case "You are connecting via: IPv4", "IPv4":
+		checkIP = 6
+	case "You are connecting via: IPv6", "IPv6":
+		checkIP = 4
+	default:
 		return fmt.Errorf("unknown connection mode")
 	}
 
-	servers := make(map[string]*common.MonitorServer)
+	// Only the old abbreviated greeting lacks a list terminator. For the
+	// standard greeting even an empty list needs an explicit acknowledgement.
+	legacy := mode == "IPv4" || mode == "IPv6"
+	if !legacy {
+		idle = 0
+		if err := conn.SetWriteDeadline(overall); err != nil {
+			return err
+		}
+		if _, err := io.WriteString(conn, "pong on\nmonitors end\npong off\n"); err != nil {
+			return err
+		}
+	}
+	var configs []monitorConfig
 	for {
 		line, err := readLine(conn, reader, &remaining, idle, overall)
 		if err != nil {
-			if errors.Is(err, context.DeadlineExceeded) {
-				return err
-			}
 			var timeout net.Error
-			if errors.As(err, &timeout) && timeout.Timeout() {
-				break // No count/terminator exists; discard any incomplete final record.
+			if legacy && !errors.Is(err, context.DeadlineExceeded) && errors.As(err, &timeout) && timeout.Timeout() {
+				break
 			}
 			return err
 		}
-		if !strings.Contains(line, "monitor") {
-			continue
+		line = strings.Trim(line, "\x00\r\n")
+		if line == "monitors end" || line == "1" {
+			break
 		}
-		start, end := strings.IndexByte(line, '{'), strings.LastIndexByte(line, '}')+1
-		if start < 0 || end <= start {
-			continue
+		if legacy {
+			line = strings.TrimPrefix(line, "monitor ")
 		}
-		var cfg struct {
-			Name     string `json:"name"`
-			Type     string `json:"type"`
-			Host     string `json:"host"`
-			Interval int    `json:"interval"`
+		var cfg monitorConfig
+		if err := json.Unmarshal([]byte(line), &cfg); err != nil || cfg.Name == "" || (!legacy && (cfg.Host == "" || cfg.Type == "" || cfg.Interval <= 0)) {
+			if legacy {
+				continue
+			}
+			return fmt.Errorf("invalid monitor record %d", len(configs)+1)
 		}
-		if err := json.Unmarshal([]byte(line[start:end]), &cfg); err != nil {
-			continue
-		}
-		servers[cfg.Name] = &common.MonitorServer{
-			Type: cfg.Type, Host: cfg.Host, Interval: cfg.Interval, Stop: make(chan struct{}),
-		}
+		configs = append(configs, cfg)
 	}
 
+	servers := monitorServers(configs)
 	if !time.Now().Before(overall) {
 		return context.DeadlineExceeded
 	}
@@ -224,7 +292,12 @@ func (s *Sender) handleMonitorConfigWithTimeouts(ctx context.Context, conn net.C
 			close(ms.Stop)
 		}
 		st.MonitorServers = servers
+		st.Online4Ready, st.Online6Ready = false, false
 	})
+	if ctx.Err() != nil {
+		return nil
+	}
+	go s.monitor.StartNetworkCheck(ctx, checkIP)
 	for name, ms := range servers {
 		go s.monitor.StartCustomMonitor(ctx, name, ms)
 	}
@@ -239,7 +312,8 @@ func (s *Sender) sendStatusLoop(ctx context.Context, conn net.Conn) {
 // successful write, while the status timer retains its independent cadence.
 func (s *Sender) sendStatusLoopWithIntervals(ctx context.Context, conn net.Conn, nextInterval func() time.Duration, heartbeat time.Duration) {
 	interval := nextInterval()
-	if interval <= 0 || heartbeat <= 0 {
+	collectionInterval, err := config.IntervalDuration(s.cfg.Interval)
+	if err != nil || interval <= 0 || heartbeat <= 0 {
 		slog.Error("Invalid sender interval")
 		return
 	}
@@ -253,16 +327,27 @@ func (s *Sender) sendStatusLoopWithIntervals(ctx context.Context, conn net.Conn,
 		select {
 		case <-ctx.Done():
 			return
-		case tick := <-statusTimer.C:
-			statusTick = tick
+		case statusTick = <-statusTimer.C:
+		case <-heartbeatTimer.C:
+		}
+		ready, stalled := s.sampleState(collectionInterval)
+		if stalled {
+			slog.Warn("Collection stalled, closing connection")
+			return
+		}
+		if !statusTick.IsZero() {
+			if !ready {
+				statusTimer.Reset(min(interval, time.Second))
+				continue
+			}
 			data, err := json.Marshal(s.buildStatus())
 			if err != nil {
 				slog.Error("Marshal status failed", "err", err)
-				statusTimer.Reset(time.Until(tick.Add(nextInterval())))
+				statusTimer.Reset(time.Until(statusTick.Add(nextInterval())))
 				continue
 			}
 			line = "update " + string(data) + "\n"
-		case <-heartbeatTimer.C:
+		} else {
 			line = "pong off\n"
 		}
 		conn.SetWriteDeadline(time.Now().Add(connectionTimeout))
@@ -275,11 +360,22 @@ func (s *Sender) sendStatusLoopWithIntervals(ctx context.Context, conn net.Conn,
 			return
 		}
 		if !statusTick.IsZero() {
-			s.sendCount++
+			// The counter only tracks warmup; keep it bounded on 32-bit hosts.
+			if s.sendCount < firstFastSendCount {
+				s.sendCount++
+			}
 			statusTimer.Reset(time.Until(statusTick.Add(nextInterval())))
 		}
 		heartbeatTimer.Reset(heartbeat)
 	}
+}
+
+// Return a copy, never a pointer into the mutable Store.
+func optional[T any](v T, ready bool) *T {
+	if !ready {
+		return nil
+	}
+	return &v
 }
 
 func (s *Sender) buildStatus() common.ServerStatus {
@@ -287,7 +383,7 @@ func (s *Sender) buildStatus() common.ServerStatus {
 	s.store.RLock()
 	defer s.store.RUnlock()
 	status := s.store
-	return common.ServerStatus{
+	report := common.ServerStatus{
 		Uptime:      status.Uptime,
 		Load1:       jsoniter.Number(fmt.Sprintf("%.2f", status.Load1)),
 		Load5:       jsoniter.Number(fmt.Sprintf("%.2f", status.Load5)),
@@ -295,14 +391,28 @@ func (s *Sender) buildStatus() common.ServerStatus {
 		MemoryTotal: status.MemoryTotal, MemoryUsed: status.MemoryUsed,
 		SwapTotal: status.SwapTotal, SwapUsed: status.SwapUsed,
 		HddTotal: status.HddTotal, HddUsed: status.HddUsed,
-		CPU:      jsoniter.Number(fmt.Sprintf("%.1f", status.CPU)),
-		CPUCores: status.CPUCores, CPUModel: status.CPUModel, OS: status.OS,
-		NetworkRx: status.NetworkRx, NetworkTx: status.NetworkTx,
-		NetworkIn: status.NetworkIn, NetworkOut: status.NetworkOut,
-		Online4: status.Online4, Online6: status.Online6,
-		PingCU: status.PingCU, PingCM: status.PingCM, PingCT: status.PingCT,
-		TimeCU: status.TimeCU, TimeCT: status.TimeCT, TimeCM: status.TimeCM,
+		HddIncomplete: status.HddIncomplete,
+		CPU:           jsoniter.Number(fmt.Sprintf("%.1f", status.CPU)),
+		CPUCores:      status.CPUCores, CPUModel: status.CPUModel, OS: status.OS,
+		Online4: optional(status.Online4, status.Online4Ready),
+		Online6: optional(status.Online6, status.Online6Ready),
+		PingCU:  optional(status.PingCU, status.PingCUReady),
+		PingCM:  optional(status.PingCM, status.PingCMReady),
+		PingCT:  optional(status.PingCT, status.PingCTReady),
+		TimeCU:  status.TimeCU, TimeCT: status.TimeCT, TimeCM: status.TimeCM,
 		TCP: status.TCP, UDP: status.UDP, Process: status.Process, Thread: status.Thread,
 		IoRead: status.IoRead, IoWrite: status.IoWrite, Custom: custom,
 	}
+	// The server accepts signed 64-bit byte counts. A bad traffic reading
+	// must not cause the entire report to be rejected.
+	if status.TrafficUnavailable || status.NetworkIn > math.MaxInt64 || status.NetworkOut > math.MaxInt64 {
+		report.TrafficUnavailable = true
+	} else {
+		report.Traffic = status.Traffic
+		report.NetworkStats = &common.NetworkStats{
+			NetworkRx: status.NetworkRx, NetworkTx: status.NetworkTx,
+			NetworkIn: status.NetworkIn, NetworkOut: status.NetworkOut,
+		}
+	}
+	return report
 }

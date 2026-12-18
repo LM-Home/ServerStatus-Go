@@ -156,6 +156,9 @@ func (c *Config) validate() {
 	if c.Port < 1 || c.Port > 65535 {
 		log.Fatal("端口号必须在1到65535之间")
 	}
+	if c.ProbePort < 1 || c.ProbePort > 65535 {
+		log.Fatal("探针端口号必须在1到65535之间")
+	}
 	if _, err := IntervalDuration(c.Interval); err != nil {
 		log.Fatal(err)
 	}

@@ -80,7 +80,15 @@ func main() {
 
 func runCollectionLoop(ctx context.Context, ticks <-chan time.Time, collect func(context.Context) error, warn func(error)) {
 	failed := false
-	for {
+	for ctx.Err() == nil {
+		err := collect(ctx)
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil && !failed {
+			warn(err)
+		}
+		failed = err != nil
 		select {
 		case <-ctx.Done():
 			return
@@ -88,18 +96,6 @@ func runCollectionLoop(ctx context.Context, ticks <-chan time.Time, collect func
 			if !ok {
 				return
 			}
-			err := collect(ctx)
-			if ctx.Err() != nil {
-				return
-			}
-			if err != nil {
-				if !failed {
-					warn(err)
-				}
-				failed = true
-				continue
-			}
-			failed = false
 		}
 	}
 }

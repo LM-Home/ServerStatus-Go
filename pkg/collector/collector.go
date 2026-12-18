@@ -5,10 +5,11 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"io"
+	"io/fs"
 	"math"
 	"os"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,15 +20,17 @@ import (
 	"github.com/shirou/gopsutil/v3/cpu"
 	"github.com/shirou/gopsutil/v3/disk"
 	"github.com/shirou/gopsutil/v3/host"
+	"github.com/shirou/gopsutil/v3/load"
+	"github.com/shirou/gopsutil/v3/mem"
 )
 
-var ValidFs = []string{"ext4", "ext3", "ext2", "reiserfs", "jfs", "btrfs", "fuseblk", "zfs", "simfs", "ntfs", "fat32", "exfat", "xfs", "apfs"}
+var ValidFs = []string{"ext4", "ext3", "ext2", "reiserfs", "jfs", "btrfs", "fuseblk", "zfs", "simfs", "ntfs", "ntfs3", "fat32", "vfat", "exfat", "xfs", "f2fs", "apfs", "ufs"}
 
 type Collector struct {
 	cfg              *config.Config
 	store            *common.Store
 	workers          sync.WaitGroup
-	readNetBytes     func() (uint64, uint64, error)
+	readNetwork      func() (networkReading, error)
 	readCPUTime      func() (cpuTime, error)
 	readDiskCounters func(context.Context) (map[string]disk.IOCountersStat, error)
 	runVnstat        func(context.Context) ([]byte, error)
@@ -35,13 +38,14 @@ type Collector struct {
 
 func NewCollector(cfg *config.Config, store *common.Store) *Collector {
 	c := &Collector{cfg: cfg, store: store}
-	c.readNetBytes = c.getNetBytes
+	c.readNetwork = networkReader(os.Getenv("TRAFFIC_INTERFACES"))
 	c.readCPUTime = c.getCPUTime
-	c.readDiskCounters = func(ctx context.Context) (map[string]disk.IOCountersStat, error) {
-		return disk.IOCountersWithContext(ctx)
-	}
+	c.readDiskCounters = readDiskCounters
 	c.runVnstat = func(ctx context.Context) ([]byte, error) {
-		return exec.CommandContext(ctx, "vnstat", "--oneline", "b").Output()
+		cmd := exec.CommandContext(ctx, "vnstat", "--oneline", "b")
+		// Descendants may keep output pipes open after vnStat exits or is killed.
+		cmd.WaitDelay = time.Second
+		return cmd.Output()
 	}
 	return c
 }
@@ -82,9 +86,9 @@ func (c *Collector) CollectAll(ctx context.Context) error {
 	uptime := c.getUptime()
 	load1, load5, load15 := c.getLoad()
 	memTotal, memUsed, swapTotal, swapUsed := c.getMemory()
-	hddTotal, hddUsed := c.getDisk()
+	hddTotal, hddUsed, hddIncomplete := c.getDisk()
 	cpu := c.getCPU(ctx)
-	tcp, udp, process, thread := c.getTupd()
+	tcp, udp, process, thread := c.getTupd(ctx)
 
 	var netIn, netOut uint64
 	var vnstatErr error
@@ -96,6 +100,11 @@ func (c *Collector) CollectAll(ctx context.Context) error {
 	}
 
 	c.store.Update(func(s *common.Store) {
+		// Cancellation may happen while this publication waits for the lock.
+		if err := ctx.Err(); err != nil {
+			vnstatErr = err
+			return
+		}
 		s.Uptime = uptime
 		s.Load1 = load1
 		s.Load5 = load5
@@ -106,20 +115,29 @@ func (c *Collector) CollectAll(ctx context.Context) error {
 		s.SwapUsed = swapUsed
 		s.HddTotal = hddTotal
 		s.HddUsed = hddUsed
+		s.HddIncomplete = hddIncomplete
+		s.LastCollected = time.Now()
 		s.CPU = cpu
 		s.TCP = tcp
 		s.UDP = udp
 		s.Process = process
 		s.Thread = thread
-		if c.cfg.IsVnstat && vnstatErr == nil {
-			s.NetworkIn = netIn
-			s.NetworkOut = netOut
+		if c.cfg.IsVnstat {
+			// vnStat totals cannot be reconciled with per-interface kernel counters.
+			s.Traffic = common.Traffic{TrafficUnavailable: vnstatErr != nil}
+			if vnstatErr == nil {
+				s.NetworkIn, s.NetworkOut = netIn, netOut
+			}
 		}
 	})
 	return vnstatErr
 }
 
 func (c *Collector) getUptime() uint64 {
+	if runtime.GOOS != "linux" {
+		uptime, _ := host.Uptime()
+		return uptime
+	}
 	data, err := os.ReadFile("/proc/uptime")
 	if err != nil {
 		return 0
@@ -130,64 +148,64 @@ func (c *Collector) getUptime() uint64 {
 }
 
 func (c *Collector) getLoad() (l1, l5, l15 float64) {
-	data, err := os.ReadFile("/proc/loadavg")
+	avg, err := load.Avg()
 	if err != nil {
 		return 0, 0, 0
 	}
-	parts := strings.Fields(string(data))
-	if len(parts) >= 3 {
-		l1, _ = strconv.ParseFloat(parts[0], 64)
-		l5, _ = strconv.ParseFloat(parts[1], 64)
-		l15, _ = strconv.ParseFloat(parts[2], 64)
-	}
-	return
+	return avg.Load1, avg.Load5, avg.Load15
 }
 
 func (c *Collector) getMemory() (total, used, swapTotal, swapUsed uint64) {
+	if runtime.GOOS != "linux" {
+		// gopsutil reports bytes, while the wire format uses KiB.
+		if ram, err := mem.VirtualMemory(); err == nil {
+			total, used = ram.Total>>10, ram.Used>>10
+		}
+		swapTotal, swapUsed = systemSwapMemory()
+		swapTotal, swapUsed = swapTotal>>10, swapUsed>>10
+		return
+	}
 	data, err := os.ReadFile("/proc/meminfo")
 	if err != nil {
 		return
 	}
+	return parseMemory(data)
+}
+
+func parseMemory(data []byte) (total, used, swapTotal, swapUsed uint64) {
 	memInfo := make(map[string]uint64)
-	scanner := bufio.NewScanner(strings.NewReader(string(data)))
+	scanner := bufio.NewScanner(bytes.NewReader(data))
 	for scanner.Scan() {
 		parts := strings.Fields(scanner.Text())
 		if len(parts) >= 2 {
-			val, _ := strconv.ParseUint(parts[1], 10, 64)
-			memInfo[parts[0]] = val
+			if val, err := strconv.ParseUint(parts[1], 10, 64); err == nil {
+				memInfo[parts[0]] = val
+			}
 		}
 	}
 	total = memInfo["MemTotal:"]
 	if total == 0 {
 		return
 	}
-	free := memInfo["MemFree:"]
-	buffers := memInfo["Buffers:"]
-	cached := memInfo["Cached:"]
-	sreclaimable := memInfo["SReclaimable:"]
-
-	// Defensive check to prevent underflow
-	overhead := free + buffers + cached + sreclaimable
-	if total > overhead {
-		used = total - overhead
-	} else {
-		used = 0
+	available, ok := memInfo["MemAvailable:"]
+	if !ok {
+		// Shared memory is included in Cached but cannot be reclaimed as page cache.
+		cache := counterDelta(memInfo["Cached:"]+memInfo["SReclaimable:"], memInfo["Shmem:"])
+		available = memInfo["MemFree:"] + memInfo["Buffers:"] + cache
 	}
-
+	used = counterDelta(total, available)
 	swapTotal = memInfo["SwapTotal:"]
-	swapUsed = 0
-	if swapTotal > memInfo["SwapFree:"] {
-		swapUsed = swapTotal - memInfo["SwapFree:"]
-	}
+	swapUsed = counterDelta(swapTotal, memInfo["SwapFree:"])
 	return
 }
 
-func (c *Collector) getDisk() (total, used uint64) {
-	diskList, _ := disk.Partitions(false)
-	return aggregateDiskUsage(ValidFs, diskList, disk.Usage)
+func localDiskUsage() (total, used uint64, incomplete bool) {
+	diskList, err := disk.Partitions(false)
+	total, used, incomplete = aggregateDiskUsage(ValidFs, diskList, disk.Usage)
+	return total, used, incomplete || err != nil
 }
 
-func aggregateDiskUsage(validFilesystems []string, partitions []disk.PartitionStat, usageLookup func(string) (*disk.UsageStat, error)) (total, used uint64) {
+func aggregateDiskUsage(validFilesystems []string, partitions []disk.PartitionStat, usageLookup func(string) (*disk.UsageStat, error)) (total, used uint64, incomplete bool) {
 	devices := make(map[string]struct{})
 	for _, partition := range partitions {
 		if _, seen := devices[partition.Device]; seen || !isValidFilesystem(partition.Fstype, validFilesystems) {
@@ -198,10 +216,17 @@ func aggregateDiskUsage(validFilesystems []string, partitions []disk.PartitionSt
 			continue
 		}
 		devices[partition.Device] = struct{}{}
-		total += usage.Total / 1024 / 1024
-		used += usage.Used / 1024 / 1024
+		total += usage.Total
+		used += usage.Used
 	}
-	return total, used
+	// A later mount alias may recover a failed lookup for the same device.
+	for _, partition := range partitions {
+		if _, seen := devices[partition.Device]; !seen && isValidFilesystem(partition.Fstype, validFilesystems) {
+			incomplete = true
+			break
+		}
+	}
+	return total >> 20, used >> 20, incomplete
 }
 
 func isValidFilesystem(name string, validFilesystems []string) bool {
@@ -265,6 +290,23 @@ type cpuTime struct {
 }
 
 func (c *Collector) getCPUTime() (cpuTime, error) {
+	if runtime.GOOS != "linux" {
+		times, err := cpu.Times(false)
+		if err != nil {
+			return cpuTime{}, err
+		}
+		if len(times) == 0 {
+			return cpuTime{}, fmt.Errorf("no aggregate CPU counters")
+		}
+		// Preserve sub-second precision when converting cumulative seconds.
+		t := times[0]
+		return cpuTime{
+			user: uint64(t.User * 1e6), nice: uint64(t.Nice * 1e6),
+			system: uint64(t.System * 1e6), idle: uint64(t.Idle * 1e6),
+			iowait: uint64(t.Iowait * 1e6), irq: uint64(t.Irq * 1e6),
+			softirq: uint64(t.Softirq * 1e6), steal: uint64(t.Steal * 1e6),
+		}, nil
+	}
 	data, err := os.ReadFile("/proc/stat")
 	if err != nil {
 		return cpuTime{}, err
@@ -299,31 +341,6 @@ func parseCPUTime(data []byte) (cpuTime, error) {
 	return sample, nil
 }
 
-func (c *Collector) netSpeedMonitor(ctx context.Context, interval time.Duration) {
-	var sample networkSample
-	for ctx.Err() == nil {
-		rx, tx, err := c.readNetBytes()
-		if err == nil {
-			now := time.Now()
-			read, write, elapsed := sample.update(rx, tx, now)
-			c.store.Update(func(s *common.Store) {
-				s.NetworkRx, s.NetworkTx = read, write
-				s.NetDiff = elapsed.Seconds()
-				s.NetClock = float64(now.UnixNano()) / 1e9
-				s.AvgRx, s.AvgTx = nonnegativeInt64(float64(rx)), nonnegativeInt64(float64(tx))
-				// The speed sample also supplies cumulative bytes; vnstat retains
-				// ownership of cumulative totals when explicitly enabled.
-				if !c.cfg.IsVnstat {
-					s.NetworkIn, s.NetworkOut = rx, tx
-				}
-			})
-		}
-		if !waitForSample(ctx, interval) {
-			return
-		}
-	}
-}
-
 func waitForSample(ctx context.Context, interval time.Duration) bool {
 	timer := time.NewTimer(interval)
 	defer timer.Stop()
@@ -333,15 +350,6 @@ func waitForSample(ctx context.Context, interval time.Duration) bool {
 	case <-timer.C:
 		return ctx.Err() == nil
 	}
-}
-
-func (c *Collector) getNetBytes() (rx, tx uint64, err error) {
-	file, err := os.Open("/proc/net/dev")
-	if err != nil {
-		return 0, 0, err
-	}
-	defer file.Close()
-	return parseNetDev(file)
 }
 
 func isIgnoredNetworkInterface(name string) bool {
@@ -369,53 +377,11 @@ func isIgnoredNetworkInterface(name string) bool {
 	return false
 }
 
-func parseNetDev(reader io.Reader) (rx, tx uint64, err error) {
-	scanner := bufio.NewScanner(reader)
-	for scanner.Scan() {
-		name, counters, ok := strings.Cut(scanner.Text(), ":")
-		if !ok || isIgnoredNetworkInterface(name) {
-			continue
-		}
-		parts := strings.Fields(counters)
-		if len(parts) < 16 {
-			continue
-		}
-		r, rxErr := strconv.ParseUint(parts[0], 10, 64)
-		t, txErr := strconv.ParseUint(parts[8], 10, 64)
-		if rxErr != nil || txErr != nil {
-			continue
-		}
-		rx += r
-		tx += t
-	}
-	return rx, tx, scanner.Err()
-}
-
 func counterDelta(current, previous uint64) uint64 {
 	if current < previous {
 		return 0
 	}
 	return current - previous
-}
-
-type networkSample struct {
-	rx, tx      uint64
-	at          time.Time
-	initialized bool
-}
-
-func (s *networkSample) update(rx, tx uint64, now time.Time) (read, write int64, elapsed time.Duration) {
-	if s.initialized {
-		elapsed = now.Sub(s.at)
-		if elapsed > 0 {
-			read = nonnegativeInt64(float64(counterDelta(rx, s.rx)) / elapsed.Seconds())
-			write = nonnegativeInt64(float64(counterDelta(tx, s.tx)) / elapsed.Seconds())
-		} else {
-			elapsed = 0
-		}
-	}
-	s.rx, s.tx, s.at, s.initialized = rx, tx, now, true
-	return
 }
 
 func nonnegativeInt64(value float64) int64 {
@@ -447,15 +413,17 @@ func (c *Collector) diskIOMonitor(ctx context.Context, interval time.Duration) {
 	for ctx.Err() == nil {
 		current, err := c.readDiskCounters(ctx)
 		if err != nil {
-			previous = nil
-		} else {
-			read, write := diskCounterDelta(previous, current)
-			c.store.Update(func(s *common.Store) {
-				// Keep the existing unit: bytes transferred in this interval.
-				s.IoRead, s.IoWrite = read, write
-			})
-			previous = current
+			current = nil
 		}
+		read, write := diskCounterDelta(previous, current)
+		c.store.Update(func(s *common.Store) {
+			if ctx.Err() != nil {
+				return
+			}
+			// Keep the existing unit: bytes transferred in this interval.
+			s.IoRead, s.IoWrite = read, write
+		})
+		previous = current
 		if !waitForSample(ctx, interval) {
 			return
 		}
@@ -463,11 +431,21 @@ func (c *Collector) diskIOMonitor(ctx context.Context, interval time.Duration) {
 }
 
 func (c *Collector) trafficVnstat(ctx context.Context) (uint64, uint64, error) {
+	// A stalled vnStat command must not stop all subsequent metric samples.
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
 	buf, err := c.runVnstat(ctx)
+	if ctx.Err() != nil {
+		return 0, 0, ctx.Err()
+	}
 	if err != nil {
 		return 0, 0, err
 	}
-	return parseVnstatOutput(buf)
+	rx, tx, err := parseVnstatOutput(buf)
+	if rx > math.MaxInt64 || tx > math.MaxInt64 {
+		return 0, 0, fmt.Errorf("vnstat totals exceed server counter range")
+	}
+	return rx, tx, err
 }
 
 func parseVnstatOutput(data []byte) (rx, tx uint64, err error) {
@@ -486,62 +464,49 @@ func parseVnstatOutput(data []byte) (rx, tx uint64, err error) {
 	return rx, tx, nil
 }
 
-func (c *Collector) getTupd() (tcp, udp, process, thread int) {
-	tcp = c.countProcNet("/proc/net/tcp") + c.countProcNet("/proc/net/tcp6")
-	udp = c.countProcNet("/proc/net/udp") + c.countProcNet("/proc/net/udp6")
-	process = c.countProcesses()
-	thread = c.countThreads()
+func (c *Collector) getTupd(ctx context.Context) (tcp, udp, process, thread int) {
+	if runtime.GOOS == "linux" {
+		return linuxCounts(os.DirFS("/proc"))
+	}
+	return nonLinuxCounts(ctx)
+}
+
+func linuxCounts(proc fs.FS) (tcp, udp, processes, threads int) {
+	tcp = connectedSockets(proc, "net/tcp") + connectedSockets(proc, "net/tcp6")
+	udp = connectedSockets(proc, "net/udp") + connectedSockets(proc, "net/udp6")
+	entries, _ := fs.ReadDir(proc, ".")
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		if _, err := strconv.ParseUint(entry.Name(), 10, 32); err != nil {
+			continue
+		}
+		processes++
+		// A process may exit between listing its PID and reading its tasks.
+		tasks, _ := fs.ReadDir(proc, entry.Name()+"/task")
+		threads += len(tasks)
+	}
 	return
 }
 
-// countProcNet 读取 /proc/net/* 文件统计连接数（跳过首行 header）
-func (c *Collector) countProcNet(path string) int {
-	data, err := os.ReadFile(path)
+func connectedSockets(proc fs.FS, path string) int {
+	file, err := proc.Open(path)
 	if err != nil {
 		return 0
 	}
-	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
-	if len(lines) <= 1 {
-		return 0
-	}
-	return len(lines) - 1
-}
-
-// countProcesses 统计 /proc 下数字目录（即 PID）数量
-func (c *Collector) countProcesses() int {
-	entries, err := os.ReadDir("/proc")
-	if err != nil {
-		return 0
-	}
+	defer file.Close()
+	scanner := bufio.NewScanner(file)
+	scanner.Scan() // column names
 	count := 0
-	for _, entry := range entries {
-		if entry.IsDir() {
-			if _, err := strconv.Atoi(entry.Name()); err == nil {
-				count++
-			}
+	for scanner.Scan() {
+		fields := bytes.Fields(scanner.Bytes())
+		// Match ss -Hntu by excluding LISTEN (0A) and CLOSE (07, including unconnected UDP).
+		if len(fields) >= 4 && string(fields[3]) != "0A" && string(fields[3]) != "07" {
+			count++
 		}
 	}
 	return count
-}
-
-// countThreads 从 /proc/loadavg 第4字段获取系统总线程数
-// 格式: "0.01 0.04 0.01 1/234 5678" → 234
-func (c *Collector) countThreads() int {
-	data, err := os.ReadFile("/proc/loadavg")
-	if err != nil {
-		return 0
-	}
-	parts := strings.Fields(string(data))
-	if len(parts) < 4 {
-		return 0
-	}
-	// 第4字段格式: "running/total"
-	slash := strings.Split(parts[3], "/")
-	if len(slash) != 2 {
-		return 0
-	}
-	total, _ := strconv.Atoi(slash[1])
-	return total
 }
 
 func (c *Collector) getCPUCores() int {
@@ -553,6 +518,20 @@ func (c *Collector) getCPUCores() int {
 }
 
 func (c *Collector) getCPUModel() string {
+	if runtime.GOOS == "linux" {
+		data, _ := os.ReadFile("/proc/cpuinfo")
+		if model := cpuFields(data)["model name"]; !isGenericCPUModel(model) {
+			return model
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "lscpu")
+		cmd.Env = append(os.Environ(), "LC_ALL=C")
+		lscpu, _ := cmd.Output()
+		if model := linuxCPUModel(data, lscpu); model != "" {
+			return model
+		}
+	}
 	infos, err := cpu.Info()
 	if err != nil || len(infos) == 0 {
 		return c.getCPUModelFallback()
@@ -579,41 +558,74 @@ func (c *Collector) getCPUModelFallback() string {
 }
 
 func normalizeCPUModel(value string) string {
-	return strings.Join(strings.Fields(strings.TrimSpace(value)), " ")
+	model := []rune(strings.Join(strings.Fields(value), " "))
+	return string(model[:min(160, len(model))])
 }
 
 func isGenericCPUModel(value string) bool {
-	lower := strings.ToLower(value)
-	if lower == "" || lower == "unknown" || lower == "not available" {
+	lower := strings.NewReplacer("-", "", "_", "", " ", "").Replace(strings.ToLower(value))
+	if strings.HasPrefix(lower, "armv") || strings.Trim(lower, "0123456789") == "" {
 		return true
 	}
-	for _, generic := range []string{"x86_64", "amd64", "i386", "i686", "aarch64", "arm64", "armv7", "armv8", "x86-64", "x8664"} {
-		if lower == generic {
-			return true
-		}
+	switch lower {
+	case "unknown", "notavailable", "amd64", "i386", "i686", "aarch64", "arm64", "x8664":
+		return true
 	}
 	return false
 }
 
 func (c *Collector) getOS() string {
-	if info, err := host.Info(); err == nil && info.Platform != "" {
-		osName := strings.ToLower(info.Platform)
-		if idx := strings.Index(osName, " "); idx > 0 {
-			osName = osName[:idx]
-		}
-		return osName
+	switch runtime.GOOS {
+	case "linux":
+		return linuxOS(os.ReadFile)
+	case "freebsd", "openbsd", "netbsd":
+		return "bsd"
 	}
-	data, err := os.ReadFile("/etc/os-release")
-	if err == nil {
+	return runtime.GOOS
+}
+
+func linuxOS(read func(string) ([]byte, error)) string {
+	for _, path := range []string{"/run/host/os-release", "/etc/os-release"} {
+		data, err := read(path)
+		if err != nil {
+			continue
+		}
 		for _, line := range strings.Split(string(data), "\n") {
-			if strings.HasPrefix(strings.TrimSpace(line), "ID=") {
-				val := strings.SplitN(line, "=", 2)[1]
-				val = strings.Trim(val, "\"'")
-				if val != "" {
-					return strings.ToLower(val)
+			if id, ok := strings.CutPrefix(strings.TrimSpace(line), "ID="); ok {
+				id = strings.Trim(strings.TrimSpace(id), "\"'")
+				if id != "" {
+					return strings.ToLower(id)
 				}
+				break
 			}
 		}
 	}
 	return "linux"
+}
+
+func cpuFields(data []byte) map[string]string {
+	fields := map[string]string{}
+	for _, line := range strings.Split(string(data), "\n") {
+		key, value, ok := strings.Cut(line, ":")
+		key = strings.ToLower(strings.TrimSpace(key))
+		if ok && fields[key] == "" {
+			fields[key] = normalizeCPUModel(value)
+		}
+	}
+	return fields
+}
+
+func linuxCPUModel(cpuinfo, lscpu []byte) string {
+	p, l := cpuFields(cpuinfo), cpuFields(lscpu)
+	for _, model := range []string{p["model name"], l["model name"], p["hardware"], p["processor"]} {
+		if !isGenericCPUModel(model) {
+			return model
+		}
+	}
+	for _, model := range []string{l["vendor id"], p["vendor_id"], l["architecture"]} {
+		if model != "" {
+			return model
+		}
+	}
+	return ""
 }
